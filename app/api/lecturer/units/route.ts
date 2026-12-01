@@ -1,3 +1,4 @@
+
 import { NextResponse } from 'next/server';
 
 import pool from '@/lib/db';
@@ -16,9 +17,7 @@ async function getRequestBody(
   try {
     const text = await request.text();
 
-    if (!text.trim()) {
-      return null;
-    }
+    if (!text.trim()) return null;
 
     const parsed: unknown = JSON.parse(text);
 
@@ -37,10 +36,88 @@ async function getRequestBody(
 }
 
 /* =========================================================
+   HELPER
+   Verify lecturer has course-level assignment
+========================================================= */
+
+async function hasCourseAssignment(
+  lecturerId: number,
+  programId: number
+): Promise<boolean> {
+  const result = await pool.query(
+    `
+      SELECT 1
+      FROM lms_lecturer_programs
+      WHERE lecturer_id = $1
+        AND program_id = $2
+      LIMIT 1
+    `,
+    [lecturerId, programId]
+  );
+
+  return (result.rowCount ?? 0) > 0;
+}
+
+/* =========================================================
+   HELPER
+   Verify lecturer can access a unit.
+
+   Supports:
+   - Direct unit assignment
+   - Whole course assignment
+========================================================= */
+
+async function hasUnitAccess(
+  lecturerId: number,
+  unitId: number
+): Promise<boolean> {
+  const result = await pool.query(
+    `
+      SELECT 1
+      FROM lms_units u
+      WHERE u.id = $1
+        AND (
+          EXISTS (
+            SELECT 1
+            FROM lms_lecturer_units lu
+            WHERE lu.lecturer_id = $2
+              AND lu.unit_id = u.id
+          )
+
+          OR EXISTS (
+            SELECT 1
+            FROM lms_lecturer_programs lp
+            WHERE lp.lecturer_id = $2
+              AND lp.program_id = u.program_id
+          )
+        )
+      LIMIT 1
+    `,
+    [unitId, lecturerId]
+  );
+
+  return (result.rowCount ?? 0) > 0;
+}
+
+/* =========================================================
    GET /api/lecturer/units
 
-   Returns only units belonging to programs assigned
-   to the authenticated lecturer.
+   Returns ALL courses and units assigned to the
+   authenticated lecturer.
+
+   Assignment sources:
+
+   1. lms_lecturer_programs
+      Lecturer assigned to an entire course.
+
+   2. lms_lecturer_units
+      Lecturer assigned directly to units.
+
+   3. lms_lecturer_student_units
+      Lecturer assigned to specific student units.
+
+   Multiple assignment sources are combined using UNION
+   to prevent duplicate courses and units.
 ========================================================= */
 
 export async function GET() {
@@ -59,6 +136,87 @@ export async function GET() {
 
     const result = await pool.query(
       `
+        /* =============================================
+           IDENTIFY ALL COURSES ACCESSIBLE TO LECTURER
+        ============================================= */
+
+        WITH accessible_programs AS (
+
+          /* Course-level assignments */
+
+          SELECT
+            lp.program_id
+          FROM lms_lecturer_programs lp
+          WHERE lp.lecturer_id = $1
+
+          UNION
+
+          /* Courses containing directly assigned units */
+
+          SELECT
+            u.program_id
+          FROM lms_lecturer_units lu
+          INNER JOIN lms_units u
+            ON u.id = lu.unit_id
+          WHERE lu.lecturer_id = $1
+
+          UNION
+
+          /* Courses containing student-specific units */
+
+          SELECT
+            u.program_id
+          FROM lms_lecturer_student_units lsu
+          INNER JOIN lms_units u
+            ON u.id = lsu.unit_id
+          WHERE lsu.lecturer_id = $1
+        ),
+
+        /* =============================================
+           IDENTIFY ALL ACCESSIBLE UNITS
+        ============================================= */
+
+        accessible_units AS (
+
+          /* All units under course-level assignments */
+
+          SELECT
+            u.id AS unit_id,
+            u.program_id
+          FROM lms_units u
+          INNER JOIN lms_lecturer_programs lp
+            ON lp.program_id = u.program_id
+          WHERE lp.lecturer_id = $1
+
+          UNION
+
+          /* Direct unit assignments */
+
+          SELECT
+            lu.unit_id,
+            u.program_id
+          FROM lms_lecturer_units lu
+          INNER JOIN lms_units u
+            ON u.id = lu.unit_id
+          WHERE lu.lecturer_id = $1
+
+          UNION
+
+          /* Student-specific unit assignments */
+
+          SELECT
+            lsu.unit_id,
+            u.program_id
+          FROM lms_lecturer_student_units lsu
+          INNER JOIN lms_units u
+            ON u.id = lsu.unit_id
+          WHERE lsu.lecturer_id = $1
+        )
+
+        /* =============================================
+           RETURN COURSES AND THEIR UNITS
+        ============================================= */
+
         SELECT
           u.id,
           u.program_id,
@@ -76,26 +234,21 @@ export async function GET() {
           p.name AS course_name,
           p.code AS course_code,
 
-          COUNT(t.id)::int AS topic_count
+          COUNT(DISTINCT t.id)::int AS topic_count
 
-        FROM lms_units u
+        FROM accessible_programs ap
 
         INNER JOIN lms_programs p
-          ON p.id = u.program_id
+          ON p.id = ap.program_id
+
+        LEFT JOIN accessible_units au
+          ON au.program_id = p.id
+
+        LEFT JOIN lms_units u
+          ON u.id = au.unit_id
 
         LEFT JOIN lms_topics t
           ON t.unit_id = u.id
-
-        WHERE (
-          EXISTS (
-            SELECT 1 FROM lms_lecturer_units lu
-            WHERE lu.lecturer_id = $1 AND lu.unit_id = u.id
-          )
-          OR EXISTS (
-            SELECT 1 FROM lms_lecturer_programs lp
-            WHERE lp.lecturer_id = $1 AND lp.program_id = u.program_id
-          )
-        )
 
         GROUP BY
           u.id,
@@ -122,6 +275,10 @@ export async function GET() {
       [lecturer.id]
     );
 
+    /* =============================================
+       GROUP UNITS UNDER THEIR RESPECTIVE COURSES
+    ============================================= */
+
     const coursesMap = new Map<
       number,
       {
@@ -132,22 +289,41 @@ export async function GET() {
       }
     >();
 
-    for (const unit of result.rows) {
-      const courseId = Number(unit.course_id);
+    const units: typeof result.rows = [];
+
+    for (const row of result.rows) {
+      const courseId = Number(row.course_id);
 
       if (!coursesMap.has(courseId)) {
         coursesMap.set(courseId, {
           id: courseId,
-          name: unit.course_name,
-          code: unit.course_code,
+          name: row.course_name,
+          code: row.course_code,
           units: [],
         });
       }
+
+      /* A course without units must still be returned. */
+
+      if (row.id === null) {
+        continue;
+      }
+
+      const unit = {
+        ...row,
+        topic_count: Number(row.topic_count ?? 0),
+      };
+
+      units.push(unit);
 
       coursesMap.get(courseId)!.units.push(unit);
     }
 
     const courses = Array.from(coursesMap.values());
+
+    /* =============================================
+       API RESPONSE
+    ============================================= */
 
     return NextResponse.json(
       {
@@ -159,13 +335,17 @@ export async function GET() {
           email: lecturer.email,
         },
 
-        units: result.rows,
         courses,
-        count: result.rows.length,
+
+        units,
+
+        count: units.length,
+
         course_count: courses.length,
       },
       { status: 200 }
     );
+
   } catch (error) {
     console.error('GET LECTURER UNITS ERROR:', error);
 
@@ -185,10 +365,10 @@ export async function GET() {
 /* =========================================================
    POST /api/lecturer/units
 
-   Create a new unit.
+   Create a new course unit.
 
-   Lecturer can only create units under programs
-   assigned to that lecturer.
+   Only lecturers assigned to the entire course
+   can create new units under that course.
 ========================================================= */
 
 export async function POST(request: Request) {
@@ -261,9 +441,9 @@ export async function POST(request: Request) {
         ? body.status.trim().toLowerCase()
         : 'active';
 
-    /* =====================================================
+    /* =============================================
        VALIDATION
-    ===================================================== */
+    ============================================= */
 
     if (
       !Number.isInteger(programId) ||
@@ -295,8 +475,7 @@ export async function POST(request: Request) {
       return NextResponse.json(
         {
           success: false,
-          message:
-            'Credit hours must be a valid number.',
+          message: 'Credit hours must be a valid number.',
         },
         { status: 400 }
       );
@@ -309,8 +488,7 @@ export async function POST(request: Request) {
       return NextResponse.json(
         {
           success: false,
-          message:
-            'Year of study must be at least 1.',
+          message: 'Year of study must be at least 1.',
         },
         { status: 400 }
       );
@@ -323,50 +501,44 @@ export async function POST(request: Request) {
       return NextResponse.json(
         {
           success: false,
-          message:
-            'Term number must be at least 1.',
+          message: 'Term number must be at least 1.',
         },
         { status: 400 }
       );
     }
 
-    if (
-      !['active', 'inactive'].includes(status)
-    ) {
+    if (!['active', 'inactive'].includes(status)) {
       return NextResponse.json(
         {
           success: false,
-          message:
-            'Status must be either active or inactive.',
+          message: 'Status must be either active or inactive.',
         },
         { status: 400 }
       );
     }
 
-    /* =====================================================
+    /* =============================================
        VERIFY COURSE ASSIGNMENT
-    ===================================================== */
+    ============================================= */
 
-    const assignment = await pool.query(
-      `SELECT 1 FROM lms_lecturer_programs
-       WHERE lecturer_id = $1 AND program_id = $2 LIMIT 1`,
-      [lecturer.id, programId]
+    const assigned = await hasCourseAssignment(
+      Number(lecturer.id),
+      programId
     );
 
-    if (assignment.rowCount === 0) {
+    if (!assigned) {
       return NextResponse.json(
         {
           success: false,
-          message:
-            'You are not assigned to this course.',
+          message: 'You are not assigned to this course.',
         },
         { status: 403 }
       );
     }
 
-    /* =====================================================
+    /* =============================================
        CREATE UNIT
-    ===================================================== */
+    ============================================= */
 
     const result = await pool.query(
       `
@@ -404,27 +576,40 @@ export async function POST(request: Request) {
       ]
     );
 
+    const newUnit = result.rows[0];
+
+    /* =============================================
+       GIVE LECTURER DIRECT ACCESS TO NEW UNIT
+    ============================================= */
+
     await pool.query(
-      `INSERT INTO lms_lecturer_units (lecturer_id, unit_id, direct_access)
-       VALUES ($1, $2, TRUE)
-       ON CONFLICT (lecturer_id, unit_id)
-       DO UPDATE SET direct_access = TRUE, updated_at = CURRENT_TIMESTAMP`,
-      [lecturer.id, result.rows[0].id]
+      `
+        INSERT INTO lms_lecturer_units (
+          lecturer_id,
+          unit_id,
+          direct_access
+        )
+        VALUES ($1, $2, TRUE)
+
+        ON CONFLICT (lecturer_id, unit_id)
+        DO UPDATE SET
+          direct_access = TRUE,
+          updated_at = CURRENT_TIMESTAMP
+      `,
+      [lecturer.id, newUnit.id]
     );
 
     return NextResponse.json(
       {
         success: true,
         message: 'Course unit created successfully.',
-        unit: result.rows[0],
+        unit: newUnit,
       },
       { status: 201 }
     );
+
   } catch (error) {
-    console.error(
-      'CREATE LECTURER UNIT ERROR:',
-      error
-    );
+    console.error('CREATE LECTURER UNIT ERROR:', error);
 
     return NextResponse.json(
       {
@@ -442,12 +627,16 @@ export async function POST(request: Request) {
 /* =========================================================
    UPDATE UNIT
 
-   Supports BOTH:
+   Supports:
 
    PUT   /api/lecturer/units
    PATCH /api/lecturer/units
 
-   This fixes the 405 error when the frontend sends PUT.
+   Only lecturers authorized for the existing unit
+   can edit it.
+
+   Moving a unit to another course requires
+   course-level assignment to the destination.
 ========================================================= */
 
 async function updateUnit(request: Request) {
@@ -521,9 +710,9 @@ async function updateUnit(request: Request) {
         ? body.status.trim().toLowerCase()
         : 'active';
 
-    /* =====================================================
+    /* =============================================
        VALIDATION
-    ===================================================== */
+    ============================================= */
 
     if (
       !Number.isInteger(unitId) ||
@@ -568,8 +757,7 @@ async function updateUnit(request: Request) {
       return NextResponse.json(
         {
           success: false,
-          message:
-            'Credit hours must be a valid number.',
+          message: 'Credit hours must be a valid number.',
         },
         { status: 400 }
       );
@@ -582,8 +770,7 @@ async function updateUnit(request: Request) {
       return NextResponse.json(
         {
           success: false,
-          message:
-            'Year of study must be at least 1.',
+          message: 'Year of study must be at least 1.',
         },
         { status: 400 }
       );
@@ -596,88 +783,66 @@ async function updateUnit(request: Request) {
       return NextResponse.json(
         {
           success: false,
-          message:
-            'Term number must be at least 1.',
+          message: 'Term number must be at least 1.',
         },
         { status: 400 }
       );
     }
 
-    if (
-      !['active', 'inactive'].includes(status)
-    ) {
+    if (!['active', 'inactive'].includes(status)) {
       return NextResponse.json(
         {
           success: false,
-          message:
-            'Status must be either active or inactive.',
+          message: 'Status must be either active or inactive.',
         },
         { status: 400 }
       );
     }
 
-    /* =====================================================
-       VERIFY CURRENT UNIT BELONGS TO LECTURER
-    ===================================================== */
+    /* =============================================
+       VERIFY CURRENT UNIT ACCESS
+    ============================================= */
 
-    const ownership = await pool.query(
-      `
-        SELECT
-          u.id,
-          u.program_id
-        FROM lms_units u
-
-        WHERE u.id = $1
-          AND (
-            EXISTS (SELECT 1 FROM lms_lecturer_units lu WHERE lu.unit_id = u.id AND lu.lecturer_id = $2)
-            OR EXISTS (SELECT 1 FROM lms_lecturer_programs lp WHERE lp.program_id = u.program_id AND lp.lecturer_id = $2)
-          )
-
-        LIMIT 1
-      `,
-      [unitId, lecturer.id]
+    const ownership = await hasUnitAccess(
+      Number(lecturer.id),
+      unitId
     );
 
-    if (ownership.rowCount === 0) {
+    if (!ownership) {
       return NextResponse.json(
         {
           success: false,
-          message:
-            'You are not authorized to edit this unit.',
+          message: 'You are not authorized to edit this unit.',
         },
         { status: 403 }
       );
     }
 
-    /* =====================================================
-       VERIFY NEW COURSE IS ASSIGNED TO LECTURER
-    ===================================================== */
+    /* =============================================
+       VERIFY DESTINATION COURSE ASSIGNMENT
 
-    const assignment = await pool.query(
-      `
-        SELECT 1
-        FROM lms_lecturer_programs
-        WHERE lecturer_id = $1
-          AND program_id = $2
-        LIMIT 1
-      `,
-      [lecturer.id, programId]
+       Prevent unauthorized movement of units
+       between courses.
+    ============================================= */
+
+    const assigned = await hasCourseAssignment(
+      Number(lecturer.id),
+      programId
     );
 
-    if (assignment.rowCount === 0) {
+    if (!assigned) {
       return NextResponse.json(
         {
           success: false,
-          message:
-            'You are not assigned to the selected course.',
+          message: 'You are not assigned to the selected course.',
         },
         { status: 403 }
       );
     }
 
-    /* =====================================================
+    /* =============================================
        UPDATE UNIT
-    ===================================================== */
+    ============================================= */
 
     const result = await pool.query(
       `
@@ -723,17 +888,14 @@ async function updateUnit(request: Request) {
     return NextResponse.json(
       {
         success: true,
-        message:
-          'Course unit updated successfully.',
+        message: 'Course unit updated successfully.',
         unit: result.rows[0],
       },
       { status: 200 }
     );
+
   } catch (error) {
-    console.error(
-      'UPDATE LECTURER UNIT ERROR:',
-      error
-    );
+    console.error('UPDATE LECTURER UNIT ERROR:', error);
 
     return NextResponse.json(
       {
@@ -750,8 +912,6 @@ async function updateUnit(request: Request) {
 
 /* =========================================================
    PUT
-
-   Frontend currently sends PUT.
 ========================================================= */
 
 export async function PUT(request: Request) {
@@ -760,8 +920,6 @@ export async function PUT(request: Request) {
 
 /* =========================================================
    PATCH
-
-   Kept for compatibility.
 ========================================================= */
 
 export async function PATCH(request: Request) {
@@ -779,6 +937,9 @@ export async function PATCH(request: Request) {
 
    DELETE /api/lecturer/units
    Body: { "id": 123 }
+
+   A lecturer must have direct unit access or
+   course-level assignment to delete the unit.
 ========================================================= */
 
 export async function DELETE(request: Request) {
@@ -795,13 +956,11 @@ export async function DELETE(request: Request) {
       );
     }
 
-    /* =====================================================
+    /* =============================================
        GET UNIT ID FROM QUERY STRING
-    ===================================================== */
+    ============================================= */
 
-    const { searchParams } = new URL(
-      request.url
-    );
+    const { searchParams } = new URL(request.url);
 
     const queryId = searchParams.get('id');
 
@@ -818,10 +977,9 @@ export async function DELETE(request: Request) {
       }
     }
 
-    /* =====================================================
-       IF QUERY ID IS NOT PROVIDED,
-       READ ID FROM JSON BODY
-    ===================================================== */
+    /* =============================================
+       FALLBACK TO REQUEST BODY
+    ============================================= */
 
     if (unitId === null) {
       const body = await getRequestBody(request);
@@ -836,58 +994,42 @@ export async function DELETE(request: Request) {
       }
     }
 
-    /* =====================================================
+    /* =============================================
        VALIDATE UNIT ID
-    ===================================================== */
+    ============================================= */
 
     if (unitId === null) {
       return NextResponse.json(
         {
           success: false,
-          message:
-            'A valid unit ID is required.',
+          message: 'A valid unit ID is required.',
         },
         { status: 400 }
       );
     }
 
-    /* =====================================================
-       VERIFY LECTURER OWNS UNIT
-    ===================================================== */
+    /* =============================================
+       VERIFY LECTURER ACCESS
+    ============================================= */
 
-    const ownership = await pool.query(
-      `
-        SELECT
-          u.id,
-          u.name,
-          u.program_id
-        FROM lms_units u
-
-        WHERE u.id = $1
-          AND (
-            EXISTS (SELECT 1 FROM lms_lecturer_units lu WHERE lu.unit_id = u.id AND lu.lecturer_id = $2)
-            OR EXISTS (SELECT 1 FROM lms_lecturer_programs lp WHERE lp.program_id = u.program_id AND lp.lecturer_id = $2)
-          )
-
-        LIMIT 1
-      `,
-      [unitId, lecturer.id]
+    const ownership = await hasUnitAccess(
+      Number(lecturer.id),
+      unitId
     );
 
-    if (ownership.rowCount === 0) {
+    if (!ownership) {
       return NextResponse.json(
         {
           success: false,
-          message:
-            'You are not authorized to delete this unit.',
+          message: 'You are not authorized to delete this unit.',
         },
         { status: 403 }
       );
     }
 
-    /* =====================================================
+    /* =============================================
        CHECK WHETHER UNIT HAS TOPICS
-    ===================================================== */
+    ============================================= */
 
     const topics = await pool.query(
       `
@@ -908,9 +1050,7 @@ export async function DELETE(request: Request) {
           success: false,
           message:
             `This unit cannot be deleted because it contains ${topicCount} ${
-              topicCount === 1
-                ? 'topic'
-                : 'topics'
+              topicCount === 1 ? 'topic' : 'topics'
             }. Delete or move the topics first.`,
           topic_count: topicCount,
         },
@@ -918,9 +1058,9 @@ export async function DELETE(request: Request) {
       );
     }
 
-    /* =====================================================
+    /* =============================================
        DELETE UNIT
-    ===================================================== */
+    ============================================= */
 
     const result = await pool.query(
       `
@@ -944,18 +1084,15 @@ export async function DELETE(request: Request) {
     return NextResponse.json(
       {
         success: true,
-        message:
-          'Course unit deleted successfully.',
+        message: 'Course unit deleted successfully.',
         id: unitId,
         unit: result.rows[0],
       },
       { status: 200 }
     );
+
   } catch (error) {
-    console.error(
-      'DELETE LECTURER UNIT ERROR:',
-      error
-    );
+    console.error('DELETE LECTURER UNIT ERROR:', error);
 
     return NextResponse.json(
       {
