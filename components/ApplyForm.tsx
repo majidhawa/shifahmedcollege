@@ -225,6 +225,8 @@ const courses = [
   'German Language (A2) Proficiency',
   'German Language (B1) Proficiency',
   'German Language (B2) Proficiency',
+  'German Language (C1) Proficiency',
+  'German Language (C2) Proficiency',
   'Certificate in Community Health Level 5',
   'Diploma in Community Health Level 6',
   'Certificate in Health Service Support Level 5',
