@@ -12,42 +12,70 @@ type RouteContext = {
   }>;
 };
 
-/**
- * Resolve either:
- * 1. Numeric application database ID
- * 2. Application number, e.g. SMTC/2026/0EC71D68
- *
- * Always return the numeric applications.id because
- * admissions.application_id references that column.
- */
-async function resolveApplicationId(identifier: string) {
-  const value = decodeURIComponent(identifier).trim();
+/* =========================================================
+   RESOLVE APPLICATION ID
+
+   Supports:
+   1. Numeric database ID
+   2. Application number, e.g. SMTC/2026/0EC71D68
+
+   Returns applications.id because admissions.application_id
+   references applications.id.
+========================================================= */
+
+async function resolveApplicationId(
+  identifier: string
+): Promise<number | null> {
+  let value: string;
+
+  try {
+    value = decodeURIComponent(identifier).trim();
+  } catch {
+    return null;
+  }
 
   if (!value) {
     return null;
   }
 
+  let result;
+
   if (/^\d+$/.test(value)) {
     const numericId = Number(value);
 
-    if (!Number.isSafeInteger(numericId) || numericId <= 0) {
+    if (
+      !Number.isSafeInteger(numericId) ||
+      numericId <= 0
+    ) {
       return null;
     }
 
-    const result = await pool.query(
-      `SELECT id FROM applications WHERE id = $1 LIMIT 1`,
+    result = await pool.query(
+      `
+        SELECT id
+        FROM applications
+        WHERE id = $1
+        LIMIT 1
+      `,
       [numericId]
     );
-
-    return result.rows[0]?.id ?? null;
+  } else {
+    result = await pool.query(
+      `
+        SELECT id
+        FROM applications
+        WHERE application_number = $1
+        LIMIT 1
+      `,
+      [value]
+    );
   }
 
-  const result = await pool.query(
-    `SELECT id FROM applications WHERE application_number = $1 LIMIT 1`,
-    [value]
-  );
+  if (result.rows.length === 0) {
+    return null;
+  }
 
-  return result.rows[0]?.id ?? null;
+  return Number(result.rows[0].id);
 }
 
 /* =========================================================
@@ -59,20 +87,33 @@ export async function GET(
   context: RouteContext
 ) {
   try {
-    const admin = requireAdmin();
+    // Verify administrator access.
+    const admin = await requireAdmin();
 
     if (!admin) {
       return NextResponse.json(
         {
           success: false,
-          message: 'Unauthorized.',
+          message: 'Unauthorized. Administrator access is required.',
         },
         { status: 401 }
       );
     }
 
+    // Resolve route parameter.
     const { id: identifier } = await context.params;
 
+    if (!identifier || !identifier.trim()) {
+      return NextResponse.json(
+        {
+          success: false,
+          message: 'Application ID or application number is required.',
+        },
+        { status: 400 }
+      );
+    }
+
+    // Resolve the actual database application ID.
     const applicationId = await resolveApplicationId(identifier);
 
     if (!applicationId) {
@@ -85,6 +126,7 @@ export async function GET(
       );
     }
 
+    // Retrieve the admission associated with the application.
     const result = await pool.query(
       `
         SELECT
@@ -102,6 +144,7 @@ export async function GET(
           updated_at
         FROM admissions
         WHERE application_id = $1
+        ORDER BY created_at DESC
         LIMIT 1
       `,
       [applicationId]
@@ -111,16 +154,22 @@ export async function GET(
       return NextResponse.json(
         {
           success: false,
-          message: 'No admission exists for this application.',
+          exists: false,
+          application_id: applicationId,
+          message: 'No admission has been created for this application yet.',
         },
         { status: 404 }
       );
     }
 
-    return NextResponse.json({
-      success: true,
-      admission: result.rows[0],
-    });
+    return NextResponse.json(
+      {
+        success: true,
+        exists: true,
+        admission: result.rows[0],
+      },
+      { status: 200 }
+    );
   } catch (error) {
     console.error('GET ADMISSION ERROR:', error);
 

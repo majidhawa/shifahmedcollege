@@ -1,3 +1,4 @@
+
 export type Course = {
   slug:
     | 'mortuary-science-diploma'
@@ -53,22 +54,24 @@ export const site = {
     },
     {
       image: '/images/emt3.jpg',
-      title: 'November 2026 Intake Now Ongoing.',
-      text: 'Apply today and begin your journey towards a rewarding career in healthcare, with German A1 language training included in selected programmes.'
+      title: 'January 2027 Intake Now Ongoing.',
+      text: 'Apply today and begin your journey towards a rewarding career in healthcare, with German Language training from A1 to C2 available.'
     }
   ],
 
   marqueeItems: [
-    'November 2026 intake ongoing',
+    'January 2027 intake ongoing',
     'Applications now open',
     '12 professional training programmes available',
-    'German Language A1 training available',
+    'German Language A1, A2, B1, B2, C1 and C2 training available',
     'Practical healthcare training and professional development'
   ],
 
-  vision: 'To be a centre of quality training and professional excellence in healthcare education.',
+  vision:
+    'To be a centre of quality training and professional excellence in healthcare education.',
 
-  mission: 'To strive to equip students with the knowledge, practical skills, and ethical values needed to excel in their professional roles.',
+  mission:
+    'To strive to equip students with the knowledge, practical skills, and ethical values needed to excel in their professional roles.',
 
   motto: 'Health through innovation and research',
 
@@ -103,14 +106,13 @@ export const site = {
   ],
 
   departments: [
-  'Department of Emergency Medicine',
-  'Department of Nursing Support Services',
-  'Department of Laboratory',
-  'Department of Pathology',
-  'Department of Linguistics',
-  'Department of Community Health',
-],
-  
+    'Department of Emergency Medicine',
+    'Department of Nursing Support Services',
+    'Department of Laboratory',
+    'Department of Pathology',
+    'Department of Linguistics',
+    'Department of Community Health'
+  ],
 
   partners: [
     { name: 'NITA', image: '/images/NITA.jpeg' },
@@ -151,7 +153,6 @@ export const site = {
 };
 
 export const courses: Course[] = [
-
   // 1. DIPLOMA IN MORTUARY SCIENCE LEVEL 6
 
   {
@@ -216,7 +217,7 @@ export const courses: Course[] = [
       'Professional body handling',
       'Basic mortuary operations',
       'Ethical conduct and professional responsibility',
-        'German Language A1 included'
+      'German Language A1 included'
     ],
     entryRequirements: [
       'KCSE D (Plain) and above'
@@ -496,43 +497,52 @@ export const courses: Course[] = [
     ]
   },
 
-  // 9. GERMAN LANGUAGE A1
+  // 9. GERMAN LANGUAGE A1–C2
 
   {
     slug: 'german',
-    title: 'German Language A1&A2, B1&B2',
-    cardTitle: 'Certificate in German Language A1&A2, B1&B2',
-    duration: '7 Months',
+    title: 'German Language A1, A2, B1, B2, C1 and C2',
+    cardTitle: 'German Language A1–C2',
+    duration: '7 Months (duration may vary by level)',
     fee: 'Contact admissions for fee guidance',
     entry: 'Open entry – no fixed KCSE grade',
     heroImage: '/images/german.png',
     summary:
-      'Develop foundational German language skills in speaking, listening, reading and writing for communication, study and employment opportunities.',
+      'Develop German language proficiency from beginner to advanced levels through structured training in speaking, listening, reading and writing.',
     overview: [
-      'The German Language A1 programme introduces learners to the German language and develops foundational communication skills.',
-      'Students develop basic speaking, listening, reading and writing abilities while learning vocabulary and expressions for everyday communication.',
-      'The programme is suitable for beginners and individuals preparing for further German language studies or opportunities in German-speaking countries.'
+      'The German Language programme provides structured language training across the six recognised proficiency levels: A1, A2, B1, B2, C1 and C2.',
+      'A1 and A2 introduce learners to basic communication and everyday expressions. B1 and B2 develop independent communication and greater fluency.',
+      'C1 and C2 focus on advanced language proficiency, complex communication, comprehension and confident use of German in academic, professional and social settings.',
+      'Learners develop speaking, listening, reading and writing skills progressively according to their selected level.',
+      'The programme is suitable for beginners as well as learners who wish to advance their existing German language proficiency.'
     ],
     highlights: [
+      'A1 – Beginner proficiency',
+      'A2 – Elementary proficiency',
+      'B1 – Intermediate proficiency',
+      'B2 – Upper-intermediate proficiency',
+      'C1 – Advanced proficiency',
+      'C2 – Proficient mastery',
       'German vocabulary and grammar',
-      'Basic speaking and conversation',
+      'Speaking and conversation practice',
       'Listening comprehension',
       'Reading and writing',
-      'Everyday communication',
-      'Introduction to German culture',
-      'Language proficiency development'
+      'Everyday and professional communication',
+      'Introduction to German culture'
     ],
     entryRequirements: [
-      'Open entry',
+      'Open entry for A1 beginners',
       'No fixed KCSE grade required',
-      'No prior German language knowledge required'
+      'No prior German language knowledge required for A1',
+      'Applicants joining A2, B1, B2, C1 or C2 should demonstrate the appropriate previous-level proficiency or pass a placement assessment.'
     ],
     targetAudience: [
       'Beginners interested in learning German',
       'Healthcare professionals',
       'Caregivers',
       'Students planning to study abroad',
-      'Individuals interested in employment opportunities in German-speaking countries'
+      'Individuals interested in employment opportunities in German-speaking countries',
+      'Learners progressing from beginner to advanced German proficiency'
     ],
     technicalRequirements: [
       'Laptop, tablet or smartphone',
@@ -642,7 +652,7 @@ export const courses: Course[] = [
   {
     slug: 'health-service-support',
     title: 'Certificate in Health Service Support Level 5',
-    cardTitle: 'Certificate inHealth Service Support Level 5',
+    cardTitle: 'Certificate in Health Service Support Level 5',
     duration: '1 Year',
     fee: 'Contact admissions for fee guidance',
     entry: 'KCSE D (Plain) and above',

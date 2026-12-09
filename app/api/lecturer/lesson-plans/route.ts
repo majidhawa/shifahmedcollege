@@ -1,8 +1,9 @@
-
 import { NextRequest, NextResponse } from 'next/server';
-
-import pool from '@/lib/db';
+import { Pool } from 'pg';
 import { requireLecturer } from '@/lib/lecturer-auth';
+
+const pool = new Pool();
+const query = pool.query.bind(pool);
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -129,7 +130,7 @@ export async function GET(_request: NextRequest) {
     /* ASSIGNED PROGRAMMES AND UNITS                                          */
     /* ---------------------------------------------------------------------- */
 
-    const programsResult = await pool.query(
+    const programsResult = await query(
       `
         SELECT
           p.id,
@@ -168,7 +169,12 @@ export async function GET(_request: NextRequest) {
       [lecturer.id],
     );
 
-    const programs = programsResult.rows.map((row) => ({
+    const programs = programsResult.rows.map((row: {
+      id: number | string;
+      name: string;
+      level: string | null;
+      units: unknown;
+    }) => ({
       id: Number(row.id),
       name: row.name,
       level: row.level ?? '',
@@ -190,7 +196,7 @@ export async function GET(_request: NextRequest) {
     /* SCHEME OF WORK ENTRIES                                                 */
     /* ---------------------------------------------------------------------- */
 
-    const schemesResult = await pool.query(
+    const schemesResult = await query(
       `
         SELECT
           se.id,
@@ -230,7 +236,16 @@ export async function GET(_request: NextRequest) {
       [lecturer.id],
     );
 
-    const schemeEntries = schemesResult.rows.map((row) => ({
+    const schemeEntries = schemesResult.rows.map((row: {
+      id: number | string;
+      scheme_id: number | string;
+      week_number: number | string;
+      topic: string | null;
+      subtopic: string | null;
+      scheme_title: string | null;
+      program_id: number | string;
+      unit_id: number | string | null;
+    }) => ({
       id: Number(row.id),
       schemeId: Number(row.scheme_id),
 
@@ -249,7 +264,7 @@ export async function GET(_request: NextRequest) {
     /* PREVIOUSLY SAVED REFERENCES                                            */
     /* ---------------------------------------------------------------------- */
 
-    const referencesResult = await pool.query(
+    const referencesResult = await query(
       `
         SELECT DISTINCT
           program_id,
@@ -272,7 +287,11 @@ export async function GET(_request: NextRequest) {
       [lecturer.id],
     );
 
-    const savedReferences = referencesResult.rows.map((row) => ({
+    const savedReferences = referencesResult.rows.map((row: {
+      program_id: number | string;
+      unit_id: number | string;
+      lesson_references: string | null;
+    }) => ({
       programId: Number(row.program_id),
       unitId: Number(row.unit_id),
       references: row.lesson_references ?? '',
@@ -282,7 +301,7 @@ export async function GET(_request: NextRequest) {
     /* LESSON PLANS                                                           */
     /* ---------------------------------------------------------------------- */
 
-    const result = await pool.query(
+    const result = await query(
       `
         SELECT
           lp.id,
@@ -374,7 +393,7 @@ export async function GET(_request: NextRequest) {
       [lecturer.id],
     );
 
-    const lessonPlans = result.rows.map((row) => ({
+    const lessonPlans = result.rows.map((row: Record<string, unknown>) => ({
       id: Number(row.id),
 
       programId: Number(row.program_id),
@@ -694,7 +713,7 @@ export async function POST(request: NextRequest) {
     /* VERIFY PROGRAMME AND UNIT ACCESS                                       */
     /* ---------------------------------------------------------------------- */
 
-    const assignmentResult = await pool.query(
+    const assignmentResult = await query(
       `
         SELECT
           p.id,
@@ -740,7 +759,7 @@ export async function POST(request: NextRequest) {
     /* VERIFY AND RETRIEVE SCHEME OF WORK ENTRY                               */
     /* ---------------------------------------------------------------------- */
 
-    const schemeEntryResult = await pool.query(
+    const schemeEntryResult = await query(
       `
         SELECT
           se.id,
@@ -801,7 +820,7 @@ export async function POST(request: NextRequest) {
     /* ---------------------------------------------------------------------- */
 
     if (topicId) {
-      const topicResult = await pool.query(
+      const topicResult = await query(
         `
           SELECT t.id
 
@@ -849,7 +868,7 @@ export async function POST(request: NextRequest) {
     /* CREATE LESSON PLAN                                                     */
     /* ---------------------------------------------------------------------- */
 
-    const result = await pool.query(
+    const result = await query(
       `
         INSERT INTO lms_lesson_plans (
           program_id,
