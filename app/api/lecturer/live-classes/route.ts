@@ -441,24 +441,31 @@ export async function GET(
         values
       );
 
-    const programsResult =
-      await pool.query(
-        `
-        SELECT DISTINCT p.id, p.name
-        FROM lms_programs p
-        WHERE EXISTS (
-          SELECT 1 FROM lms_lecturer_programs llp
-          WHERE llp.program_id = p.id AND llp.lecturer_id = $1
-        ) OR EXISTS (
-          SELECT 1 FROM lms_lecturer_units lu
-          INNER JOIN lms_units u ON u.id = lu.unit_id
-          WHERE lu.lecturer_id = $1 AND u.program_id = p.id
-        )
-        ORDER BY lp.name ASC
-        `,
-        [lecturerId]
-      );
-
+   const programsResult =
+  await pool.query(
+    `
+    SELECT DISTINCT
+      p.id,
+      p.name
+    FROM lms_programs p
+    WHERE EXISTS (
+      SELECT 1
+      FROM lms_lecturer_programs llp
+      WHERE llp.program_id = p.id
+        AND llp.lecturer_id = $1
+    )
+    OR EXISTS (
+      SELECT 1
+      FROM lms_lecturer_units llu
+      INNER JOIN lms_units u
+        ON u.id = llu.unit_id
+      WHERE llu.lecturer_id = $1
+        AND u.program_id = p.id
+    )
+    ORDER BY p.name ASC
+    `,
+    [lecturerId]
+  );
     const unitsResult =
       await pool.query(
         `
