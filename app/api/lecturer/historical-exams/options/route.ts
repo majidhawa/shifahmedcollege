@@ -6,29 +6,38 @@ import { requireLecturer } from '@/lib/lecturer-auth';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
+export const revalidate = 0;
 
 /* =========================================================
    GET /api/lecturer/historical-exams/options
 
-   Returns:
-   1. Courses accessible to the lecturer.
-   2. Units accessible to the lecturer.
-   3. Students enrolled in those accessible units.
-   4. Students specifically assigned to the lecturer.
-   5. Available academic terms.
+   Automatically loads options for the authenticated lecturer.
 
-   Assignment sources:
+   PROGRAMS:
    - lms_lecturer_programs
    - lms_lecturer_units
    - lms_lecturer_student_units
 
-   This endpoint only supplies options. Saving and importing
-   historical examination results should be handled by
-   separate endpoints.
+   UNITS:
+   - Program assignments
+   - Direct unit assignments
+   - Student-specific unit assignments
+
+   STUDENTS:
+   - ONLY students in lms_lecturer_student_units
+   - Never automatically includes all students enrolled
+     in an accessible unit.
+
+   TERMS:
+   - Available academic terms.
 ========================================================= */
 
 export async function GET() {
   try {
+    /* =====================================================
+       1. AUTHENTICATE LECTURER
+    ===================================================== */
+
     const lecturer = await requireLecturer();
 
     if (!lecturer) {
@@ -43,7 +52,10 @@ export async function GET() {
 
     const lecturerId = Number(lecturer.id);
 
-    if (!Number.isInteger(lecturerId) || lecturerId <= 0) {
+    if (
+      !Number.isInteger(lecturerId) ||
+      lecturerId <= 0
+    ) {
       return NextResponse.json(
         {
           success: false,
@@ -54,439 +66,393 @@ export async function GET() {
     }
 
     /* =====================================================
-       1. ACCESSIBLE COURSES
+       2. GET LECTURER PROGRAMS
+
+       A program is accessible when:
+       - The lecturer is assigned to the entire program.
+       - The lecturer is assigned to at least one unit.
+       - The lecturer has students assigned under that program.
     ===================================================== */
 
     const coursesResult = await pool.query(
       `
-        WITH accessible_programs AS (
+      WITH accessible_programs AS (
 
-          /* Whole-course assignments */
+        SELECT lp.program_id
+        FROM lms_lecturer_programs lp
+        WHERE lp.lecturer_id = $1
 
-          SELECT lp.program_id
-          FROM lms_lecturer_programs lp
-          WHERE lp.lecturer_id = $1
+        UNION
 
-          UNION
+        SELECT u.program_id
+        FROM lms_lecturer_units llu
+        INNER JOIN lms_units u
+          ON u.id = llu.unit_id
+        WHERE llu.lecturer_id = $1
 
-          /* Courses containing directly assigned units */
+        UNION
 
-          SELECT u.program_id
-          FROM lms_lecturer_units lu
-          INNER JOIN lms_units u
-            ON u.id = lu.unit_id
-          WHERE lu.lecturer_id = $1
+        SELECT u.program_id
+        FROM lms_lecturer_student_units lsu
+        INNER JOIN lms_units u
+          ON u.id = lsu.unit_id
+        WHERE lsu.lecturer_id = $1
+      )
 
-          UNION
+      SELECT
+        p.id,
+        p.name,
+        p.code,
+        p.status
 
-          /* Courses containing student-specific assignments */
+      FROM accessible_programs ap
 
-          SELECT u.program_id
-          FROM lms_lecturer_student_units lsu
-          INNER JOIN lms_units u
-            ON u.id = lsu.unit_id
-          WHERE lsu.lecturer_id = $1
-        )
+      INNER JOIN lms_programs p
+        ON p.id = ap.program_id
 
-        SELECT
-          p.id,
-          p.name,
-          p.code,
-          p.status
-
-        FROM accessible_programs ap
-
-        INNER JOIN lms_programs p
-          ON p.id = ap.program_id
-
-        ORDER BY p.name ASC
+      ORDER BY p.name ASC
       `,
       [lecturerId]
     );
 
     /* =====================================================
-       2. ACCESSIBLE UNITS
+       3. GET LECTURER UNITS
 
-       A lecturer can access a unit through:
-       - Course-level assignment
-       - Direct unit assignment
-       - Student-specific unit assignment
+       Includes:
+       - Units under assigned programs.
+       - Directly assigned units.
+       - Units with assigned students.
+
+       UNION removes duplicate unit assignments.
     ===================================================== */
 
     const unitsResult = await pool.query(
       `
-        WITH accessible_units AS (
+      WITH accessible_units AS (
 
-          /* All units under assigned courses */
+        /* Program-level assignments */
 
-          SELECT
-            u.id AS unit_id,
-            u.program_id
+        SELECT u.id AS unit_id
 
-          FROM lms_units u
+        FROM lms_units u
 
-          INNER JOIN lms_lecturer_programs lp
-            ON lp.program_id = u.program_id
+        INNER JOIN lms_lecturer_programs lp
+          ON lp.program_id = u.program_id
 
-          WHERE lp.lecturer_id = $1
+        WHERE lp.lecturer_id = $1
 
-          UNION
+        UNION
 
-          /* Direct unit assignments */
+        /* Direct unit assignments */
 
-          SELECT
-            lu.unit_id,
-            u.program_id
+        SELECT llu.unit_id
 
-          FROM lms_lecturer_units lu
+        FROM lms_lecturer_units llu
 
-          INNER JOIN lms_units u
-            ON u.id = lu.unit_id
+        WHERE llu.lecturer_id = $1
 
-          WHERE lu.lecturer_id = $1
+        UNION
 
-          UNION
+        /* Student-specific assignments */
 
-          /* Student-specific unit assignments */
+        SELECT lsu.unit_id
 
-          SELECT
-            lsu.unit_id,
-            u.program_id
+        FROM lms_lecturer_student_units lsu
 
-          FROM lms_lecturer_student_units lsu
+        WHERE lsu.lecturer_id = $1
+      )
 
-          INNER JOIN lms_units u
-            ON u.id = lsu.unit_id
+      SELECT
+        u.id,
+        u.program_id,
+        u.code,
+        u.name,
+        u.description,
+        u.year_of_study,
+        u.term_number,
+        u.status,
 
-          WHERE lsu.lecturer_id = $1
-        )
+        p.name AS course_name,
+        p.code AS course_code
 
-        SELECT
-          u.id,
-          u.program_id,
-          u.code,
-          u.name,
-          u.description,
-          u.year_of_study,
-          u.term_number,
-          u.status,
+      FROM accessible_units au
 
-          p.name AS course_name,
-          p.code AS course_code
+      INNER JOIN lms_units u
+        ON u.id = au.unit_id
 
-        FROM accessible_units au
+      INNER JOIN lms_programs p
+        ON p.id = u.program_id
 
-        INNER JOIN lms_units u
-          ON u.id = au.unit_id
-
-        INNER JOIN lms_programs p
-          ON p.id = u.program_id
-
-        ORDER BY
-          p.name ASC,
-          u.year_of_study ASC NULLS LAST,
-          u.term_number ASC NULLS LAST,
-          u.name ASC
+      ORDER BY
+        p.name ASC,
+        u.year_of_study ASC NULLS LAST,
+        u.term_number ASC NULLS LAST,
+        u.name ASC
       `,
       [lecturerId]
     );
 
     /* =====================================================
-       3. ELIGIBLE STUDENTS
+       4. GET ONLY STUDENTS ASSIGNED TO THIS LECTURER
 
-       Students are included when:
-       - They are enrolled in an accessible unit through
-         lms_unit_enrollments; OR
-       - They have a lecturer-specific assignment through
-         lms_lecturer_student_units.
+       IMPORTANT:
 
-       DISTINCT prevents duplicate student/unit entries
-       when both assignment paths apply.
+       We deliberately do NOT use lms_unit_enrollments
+       to retrieve all students enrolled in accessible units.
+
+       The source of student assignments is exclusively:
+
+       lms_lecturer_student_units
+
+       This ensures lecturers only see their assigned students.
+
+       Each assignment is connected to:
+       - applications
+       - lms_enrollments
+       - lms_units
+       - lms_programs
+       - lms_terms
     ===================================================== */
 
     const studentsResult = await pool.query(
       `
-        WITH accessible_units AS (
+      SELECT DISTINCT
 
-          /* Course-level unit access */
+        a.id AS student_id,
 
-          SELECT
-            u.id AS unit_id,
-            u.program_id
+        a.application_number,
+        a.admission_number,
 
-          FROM lms_units u
+        a.first_name,
+        a.middle_name,
+        a.surname,
 
-          INNER JOIN lms_lecturer_programs lp
-            ON lp.program_id = u.program_id
+        TRIM(
+          CONCAT_WS(
+            ' ',
+            NULLIF(TRIM(a.first_name), ''),
+            NULLIF(TRIM(a.middle_name), ''),
+            NULLIF(TRIM(a.surname), '')
+          )
+        ) AS student_name,
 
-          WHERE lp.lecturer_id = $1
+        e.student_number,
 
-          UNION
+        lsu.enrollment_id,
 
-          /* Direct unit access */
+        e.term_id,
 
-          SELECT
-            lu.unit_id,
-            u.program_id
+        u.id AS unit_id,
+        u.code AS unit_code,
+        u.name AS unit_name,
 
-          FROM lms_lecturer_units lu
+        u.program_id,
 
-          INNER JOIN lms_units u
-            ON u.id = lu.unit_id
+        p.name AS course_name,
+        p.code AS course_code,
 
-          WHERE lu.lecturer_id = $1
+        t.name AS term_name,
+        t.academic_year
 
-          UNION
+      FROM lms_lecturer_student_units lsu
 
-          /* Student-specific unit access */
+      INNER JOIN applications a
+        ON a.id = lsu.application_id
 
-          SELECT
-            lsu.unit_id,
-            u.program_id
+      INNER JOIN lms_units u
+        ON u.id = lsu.unit_id
 
-          FROM lms_lecturer_student_units lsu
+      INNER JOIN lms_programs p
+        ON p.id = u.program_id
 
-          INNER JOIN lms_units u
-            ON u.id = lsu.unit_id
+      LEFT JOIN lms_enrollments e
+        ON e.id = lsu.enrollment_id
+       AND e.application_id = lsu.application_id
 
-          WHERE lsu.lecturer_id = $1
-        ),
+      LEFT JOIN lms_terms t
+        ON t.id = e.term_id
 
-        eligible_student_units AS (
+      WHERE lsu.lecturer_id = $1
 
-          /* Students enrolled in accessible units */
-
-          SELECT
-            e.application_id,
-            e.id AS enrollment_id,
-            ue.unit_id,
-            e.term_id,
-            e.student_number
-
-          FROM lms_enrollments e
-
-          INNER JOIN lms_unit_enrollments ue
-            ON ue.enrollment_id = e.id
-
-          INNER JOIN accessible_units au
-            ON au.unit_id = ue.unit_id
-
-          UNION
-
-          /* Students specifically assigned to lecturer */
-
-          SELECT
-            lsu.application_id,
-            lsu.enrollment_id,
-            lsu.unit_id,
-            e.term_id,
-            e.student_number
-
-          FROM lms_lecturer_student_units lsu
-
-          INNER JOIN accessible_units au
-            ON au.unit_id = lsu.unit_id
-
-          LEFT JOIN lms_enrollments e
-            ON e.id = lsu.enrollment_id
-           AND e.application_id = lsu.application_id
-
-          WHERE lsu.lecturer_id = $1
-        )
-
-        SELECT DISTINCT
-
-          a.id AS student_id,
-
-          a.application_number,
-          a.admission_number,
-
-          a.first_name,
-          a.middle_name,
-          a.surname,
-
-          TRIM(
-            CONCAT_WS(
-              ' ',
-              NULLIF(TRIM(a.first_name), ''),
-              NULLIF(TRIM(a.middle_name), ''),
-              NULLIF(TRIM(a.surname), '')
-            )
-          ) AS student_name,
-
-          esu.student_number,
-
-          esu.enrollment_id,
-          esu.term_id,
-
-          u.id AS unit_id,
-          u.code AS unit_code,
-          u.name AS unit_name,
-
-          u.program_id,
-          p.name AS course_name,
-          p.code AS course_code,
-
-          t.name AS term_name,
-          t.academic_year
-
-        FROM eligible_student_units esu
-
-        INNER JOIN applications a
-          ON a.id = esu.application_id
-
-        INNER JOIN lms_units u
-          ON u.id = esu.unit_id
-
-        INNER JOIN lms_programs p
-          ON p.id = u.program_id
-
-        LEFT JOIN lms_terms t
-          ON t.id = esu.term_id
-
-        ORDER BY
-          p.name ASC,
-          u.name ASC,
-          student_name ASC
+      ORDER BY
+        p.name ASC,
+        u.name ASC,
+        student_name ASC
       `,
       [lecturerId]
     );
 
     /* =====================================================
-       4. AVAILABLE ACADEMIC TERMS
+       5. GET AVAILABLE ACADEMIC TERMS
     ===================================================== */
 
     const termsResult = await pool.query(
       `
-        SELECT
-          id,
-          name,
-          academic_year,
-          term_number,
-          start_date,
-          end_date,
-          status
+      SELECT
+        id,
+        name,
+        academic_year,
+        term_number,
+        start_date,
+        end_date,
+        status
 
-        FROM lms_terms
+      FROM lms_terms
 
-        ORDER BY
-          academic_year DESC,
-          term_number ASC NULLS LAST,
-          start_date DESC NULLS LAST
+      ORDER BY
+        academic_year DESC,
+        term_number ASC NULLS LAST,
+        start_date DESC NULLS LAST
       `
     );
 
     /* =====================================================
-       5. NORMALIZE COURSES
+       6. NORMALIZE PROGRAMS
     ===================================================== */
 
-    const courses = coursesResult.rows.map((course) => ({
-      id: Number(course.id),
-      name: course.name,
-      code: course.code,
-      status: course.status,
-    }));
+    const courses = coursesResult.rows.map(
+      (course) => ({
+        id: Number(course.id),
+        name: course.name,
+        code: course.code,
+        status: course.status,
+      })
+    );
 
     /* =====================================================
-       6. NORMALIZE UNITS
+       7. NORMALIZE UNITS
     ===================================================== */
 
-    const units = unitsResult.rows.map((unit) => ({
-      id: Number(unit.id),
-      program_id: Number(unit.program_id),
-      code: unit.code,
-      name: unit.name,
-      description: unit.description,
-      year_of_study:
-        unit.year_of_study === null
-          ? null
-          : Number(unit.year_of_study),
-      term_number:
-        unit.term_number === null
-          ? null
-          : Number(unit.term_number),
-      status: unit.status,
-      course_name: unit.course_name,
-      course_code: unit.course_code,
-    }));
+    const units = unitsResult.rows.map(
+      (unit) => ({
+        id: Number(unit.id),
+
+        program_id: Number(unit.program_id),
+
+        code: unit.code,
+        name: unit.name,
+        description: unit.description,
+
+        year_of_study:
+          unit.year_of_study === null
+            ? null
+            : Number(unit.year_of_study),
+
+        term_number:
+          unit.term_number === null
+            ? null
+            : Number(unit.term_number),
+
+        status: unit.status,
+
+        course_name: unit.course_name,
+        course_code: unit.course_code,
+      })
+    );
 
     /* =====================================================
-       7. NORMALIZE STUDENTS
+       8. NORMALIZE ASSIGNED STUDENTS
     ===================================================== */
 
-    const students = studentsResult.rows.map((student) => ({
-      student_id: Number(student.student_id),
+    const students = studentsResult.rows.map(
+      (student) => ({
+        student_id: Number(student.student_id),
 
-      application_number: student.application_number,
-      admission_number: student.admission_number,
+        application_number:
+          student.application_number,
 
-      first_name: student.first_name,
-      middle_name: student.middle_name,
-      surname: student.surname,
+        admission_number:
+          student.admission_number,
 
-      student_name:
-        student.student_name ||
-        student.admission_number ||
-        student.application_number ||
-        'Unnamed Student',
+        first_name: student.first_name,
+        middle_name: student.middle_name,
+        surname: student.surname,
 
-      student_number: student.student_number,
+        student_name:
+          student.student_name ||
+          student.admission_number ||
+          student.application_number ||
+          'Unnamed Student',
 
-      enrollment_id:
-        student.enrollment_id === null
-          ? null
-          : Number(student.enrollment_id),
+        student_number:
+          student.student_number,
 
-      term_id:
-        student.term_id === null
-          ? null
-          : Number(student.term_id),
+        enrollment_id:
+          student.enrollment_id === null
+            ? null
+            : Number(student.enrollment_id),
 
-      unit_id: Number(student.unit_id),
-      unit_code: student.unit_code,
-      unit_name: student.unit_name,
+        term_id:
+          student.term_id === null
+            ? null
+            : Number(student.term_id),
 
-      program_id: Number(student.program_id),
-      course_name: student.course_name,
-      course_code: student.course_code,
+        unit_id: Number(student.unit_id),
+        unit_code: student.unit_code,
+        unit_name: student.unit_name,
 
-      term_name: student.term_name,
-      academic_year: student.academic_year,
-    }));
+        program_id: Number(student.program_id),
+        course_name: student.course_name,
+        course_code: student.course_code,
+
+        term_name: student.term_name,
+        academic_year: student.academic_year,
+      })
+    );
 
     /* =====================================================
-       8. NORMALIZE TERMS
+       9. NORMALIZE ACADEMIC TERMS
     ===================================================== */
 
-    const terms = termsResult.rows.map((term) => ({
-      id: Number(term.id),
-      name: term.name,
-      academic_year: term.academic_year,
+    const terms = termsResult.rows.map(
+      (term) => ({
+        id: Number(term.id),
 
-      term_number:
-        term.term_number === null
-          ? null
-          : Number(term.term_number),
+        name: term.name,
+        academic_year: term.academic_year,
 
-      start_date: term.start_date,
-      end_date: term.end_date,
-      status: term.status,
-    }));
+        term_number:
+          term.term_number === null
+            ? null
+            : Number(term.term_number),
+
+        start_date: term.start_date,
+        end_date: term.end_date,
+        status: term.status,
+      })
+    );
 
     /* =====================================================
-       9. GROUP UNITS UNDER COURSES
+       10. GROUP UNITS UNDER THEIR PROGRAMS
     ===================================================== */
 
-    const coursesWithUnits = courses.map((course) => ({
-      ...course,
+    const coursesWithUnits = courses.map(
+      (course) => ({
+        ...course,
 
-      units: units.filter(
-        (unit) => unit.program_id === course.id
-      ),
-    }));
+        units: units.filter(
+          (unit) =>
+            unit.program_id === course.id
+        ),
+      })
+    );
 
     /* =====================================================
-       10. API RESPONSE
+       11. GROUP ASSIGNED STUDENTS UNDER PROGRAMS
+    ===================================================== */
+
+    const coursesWithStudents =
+      coursesWithUnits.map((course) => ({
+        ...course,
+
+        students: students.filter(
+          (student) =>
+            student.program_id === course.id
+        ),
+      }));
+
+    /* =====================================================
+       12. API RESPONSE
     ===================================================== */
 
     return NextResponse.json(
@@ -499,10 +465,9 @@ export async function GET() {
           email: lecturer.email,
         },
 
-        courses: coursesWithUnits,
+        courses: coursesWithStudents,
 
-        // Alias for interfaces using "programmes".
-        programmes: coursesWithUnits,
+        programmes: coursesWithStudents,
 
         units,
 
@@ -517,7 +482,13 @@ export async function GET() {
           terms: terms.length,
         },
       },
-      { status: 200 }
+      {
+        status: 200,
+        headers: {
+          'Cache-Control':
+            'no-store, no-cache, must-revalidate',
+        },
+      }
     );
   } catch (error) {
     console.error(

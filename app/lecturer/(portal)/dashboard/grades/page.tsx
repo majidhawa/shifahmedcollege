@@ -78,6 +78,7 @@ type EligibleStudent = {
 
 type HistoricalUnit = {
   id: number;
+  program_id?: number;
   name: string;
   code?: string | null;
   students: EligibleStudent[];
@@ -86,6 +87,7 @@ type HistoricalUnit = {
 type HistoricalProgram = {
   id: number;
   name: string;
+  code?: string | null;
   units: HistoricalUnit[];
 };
 
@@ -93,14 +95,60 @@ type HistoricalTerm = {
   id: number;
   name: string;
   academicYear?: string;
+  term_number?: number | null;
 };
 
 type HistoricalOptionsResponse = {
   success: boolean;
   message?: string;
-  programs?: HistoricalProgram[];
+  programs?: Array<{
+    id: number;
+    name: string;
+    code?: string | null;
+    units?: Array<{
+      id: number;
+      program_id?: number;
+      name: string;
+      code?: string | null;
+      students?: EligibleStudent[];
+    }>;
+  }>;
+  programmes?: HistoricalOptionsResponse['programs'];
+  courses?: HistoricalOptionsResponse['programs'];
+  units?: Array<{
+    id: number;
+    program_id?: number;
+    name: string;
+    code?: string | null;
+  }>;
+  students?: Array<{
+    student_id?: number;
+    application_id?: number;
+    applicationId?: number;
+    application_number?: string | null;
+    admission_number?: string | null;
+    first_name?: string | null;
+    middle_name?: string | null;
+    surname?: string | null;
+    student_name?: string | null;
+    student_number?: string | null;
+    unit_id?: number;
+    unitId?: number;
+    program_id?: number;
+    enrollment_id?: number | null;
+    term_id?: number | null;
+    term_name?: string | null;
+    academic_year?: string | null;
+  }>;
   academicYears?: string[];
-  terms?: HistoricalTerm[];
+  terms?: Array<{
+    id: number;
+    name?: string;
+    term_name?: string;
+    academicYear?: string;
+    academic_year?: string | null;
+    term_number?: number | null;
+  }>;
 };
 
 type CsvRow = {
@@ -482,38 +530,198 @@ export default function LecturerGradesPage() {
         if (!response.ok || !data.success) {
           throw new Error(
             data.message ||
-              'Unable to load eligible students and units.'
+              'Unable to load your assigned programmes, units and students.'
           );
         }
 
-        const programs = Array.isArray(data.programs)
-          ? data.programs
+        // The API may expose the programme collection as programs,
+        // programmes or courses. All three are supported here.
+        const rawPrograms =
+          data.programs || data.programmes || data.courses || [];
+
+        const rawUnits = Array.isArray(data.units) ? data.units : [];
+        const assignedStudents = Array.isArray(data.students)
+          ? data.students
           : [];
+
+        // These students must come from the lecturer-specific API
+        // assignment query. Do not load or infer students from all enrolments.
+        const normalizedStudents: Array<
+          EligibleStudent & { unitId: number }
+        > = assignedStudents
+          .map((student) => {
+            const applicationId = Number(
+              student.student_id ??
+                student.application_id ??
+                student.applicationId
+            );
+            const unitId = Number(student.unit_id ?? student.unitId);
+
+            const fullName =
+              student.student_name?.trim() ||
+              [
+                student.first_name,
+                student.middle_name,
+                student.surname,
+              ]
+                .filter(Boolean)
+                .join(' ')
+                .trim();
+
+            const admissionNumber =
+              student.admission_number?.trim() ||
+              student.student_number?.trim() ||
+              student.application_number?.trim() ||
+              '';
+
+            if (
+              !Number.isInteger(applicationId) ||
+              applicationId <= 0 ||
+              !Number.isInteger(unitId) ||
+              unitId <= 0
+            ) {
+              return null;
+            }
+
+            return {
+              applicationId,
+              unitId,
+              studentName: fullName || admissionNumber || `Student ${applicationId}`,
+              admissionNumber: admissionNumber || 'No admission number',
+            };
+          })
+          .filter(
+            (
+              student
+            ): student is EligibleStudent & { unitId: number } =>
+              student !== null
+          );
+
+        const normalizedPrograms: HistoricalProgram[] = rawPrograms
+          .map((program): HistoricalProgram | null => {
+            const programId = Number(program.id);
+
+            if (!Number.isInteger(programId) || programId <= 0) {
+              return null;
+            }
+
+            const nestedUnits = Array.isArray(program.units)
+              ? program.units
+              : [];
+
+            const programUnits =
+              nestedUnits.length > 0
+                ? nestedUnits
+                : rawUnits.filter(
+                    (unit) => Number(unit.program_id) === programId
+                  );
+
+            const units: HistoricalUnit[] = programUnits
+              .map((unit): HistoricalUnit | null => {
+                const unitId = Number(unit.id);
+
+                if (!Number.isInteger(unitId) || unitId <= 0) {
+                  return null;
+                }
+
+                const studentsForUnit = normalizedStudents
+                  .filter((student) => student.unitId === unitId)
+                  .map(
+                    ({
+                      applicationId,
+                      studentName,
+                      admissionNumber,
+                    }) => ({
+                      applicationId,
+                      studentName,
+                      admissionNumber,
+                    })
+                  );
+
+                return {
+                  id: unitId,
+                  program_id: Number(unit.program_id ?? programId),
+                  name: String(unit.name || `Unit ${unitId}`),
+                  code: unit.code ?? null,
+                  students: studentsForUnit,
+                };
+              })
+              .filter(
+                (unit): unit is HistoricalUnit => unit !== null
+              );
+
+            return {
+              id: programId,
+              name: String(program.name || `Programme ${programId}`),
+              code: program.code ?? null,
+              units,
+            };
+          })
+          .filter(
+            (program): program is HistoricalProgram =>
+              program !== null
+          );
+
+        const normalizedTerms: HistoricalTerm[] = (
+          Array.isArray(data.terms) ? data.terms : []
+        )
+          .map((term) => ({
+            id: Number(term.id),
+            name: String(
+              term.name || term.term_name || `Term ${term.id}`
+            ),
+            academicYear:
+              term.academicYear || term.academic_year || undefined,
+            term_number:
+              term.term_number == null
+                ? null
+                : Number(term.term_number),
+          }))
+          .filter(
+            (term) => Number.isInteger(term.id) && term.id > 0
+          );
+
+        const suppliedYears = Array.isArray(data.academicYears)
+          ? data.academicYears.filter(
+              (year): year is string =>
+                typeof year === 'string' && year.trim() !== ''
+            )
+          : [];
+
+        const academicYears = Array.from(
+          new Set([
+            ...suppliedYears,
+            ...normalizedTerms
+              .map((term) => term.academicYear)
+              .filter((year): year is string => Boolean(year)),
+          ])
+        ).sort((a, b) => b.localeCompare(a));
 
         setHistoricalOptions({
           success: true,
-          programs,
-          academicYears: Array.isArray(data.academicYears)
-            ? data.academicYears
-            : [],
-          terms: Array.isArray(data.terms)
-            ? data.terms
-            : [],
+          programs: normalizedPrograms,
+          academicYears,
+          terms: normalizedTerms,
         });
 
-        if (programs.length > 0) {
-          setHistoricalProgramId((current) => {
-            if (
-              current &&
-              programs.some(
-                (program) => String(program.id) === current
-              )
-            ) {
-              return current;
-            }
+        setHistoricalProgramId((current) => {
+          if (
+            current &&
+            normalizedPrograms.some(
+              (program) => String(program.id) === current
+            )
+          ) {
+            return current;
+          }
 
-            return String(programs[0].id);
-          });
+          return normalizedPrograms.length > 0
+            ? String(normalizedPrograms[0].id)
+            : '';
+        });
+
+        if (normalizedPrograms.length === 0) {
+          setHistoricalUnitId('');
+          setSelectedStudentId('');
         }
       } catch (error: unknown) {
         setHistoricalError(
@@ -589,6 +797,7 @@ export default function LecturerGradesPage() {
   useEffect(() => {
     if (!historicalUnits.length) {
       setHistoricalUnitId('');
+      setSelectedStudentId('');
       return;
     }
 
@@ -608,9 +817,15 @@ export default function LecturerGradesPage() {
 
   useEffect(() => {
     setSelectedStudentId('');
+    setStudentSearch('');
+    setIndividualScore('');
     setCsvRows([]);
     setCsvPreviewReady(false);
     setCsvFileName('');
+
+    if (csvInputRef.current) {
+      csvInputRef.current.value = '';
+    }
   }, [historicalUnitId, historicalProgramId]);
 
   /* =====================================================
@@ -1594,7 +1809,13 @@ export default function LecturerGradesPage() {
                     disabled={!selectedHistoricalUnit}
                     className="w-full rounded-xl border border-gray-200 bg-white px-3 py-2.5 text-sm text-gray-700 outline-none focus:border-brand-green focus:ring-4 focus:ring-brand-green/10 disabled:bg-gray-50"
                   >
-                    <option value="">Select student</option>
+                    <option value="">
+                      {historicalLoading
+                        ? 'Loading assigned students...'
+                        : eligibleStudents.length === 0
+                          ? 'No assigned students in this unit'
+                          : 'Select student'}
+                    </option>
                     {filteredEligibleStudents.map((student) => (
                       <option
                         key={student.applicationId}
