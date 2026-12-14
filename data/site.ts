@@ -7,7 +7,6 @@ export type Course = {
     | 'phlebotomy'
     | 'emt'
     | 'paramedicine'
-    | 'dialysis'
     | 'acls-bls'
     | 'german'
     | 'community-health-certificate'
@@ -46,11 +45,6 @@ export const site = {
       image: '/images/emt1.jpg',
       title: 'Best Medical Training College in Kitale, Kenya.',
       text: 'Modern, clean, and practical medical training designed to prepare students for real-world service and professional growth.'
-    },
-    {
-      image: '/images/emt2.jpg',
-      title: 'Healthcare Training and Professional Development.',
-      text: 'Explore Mortuary Science, Emergency Medical Technology, Caregiving, Phlebotomy, Dialysis and Community Health programmes.'
     },
     {
       image: '/images/emt3.jpg',
@@ -416,47 +410,6 @@ export const courses: Course[] = [
     ]
   },
 
-  // 7. DIALYSIS TECHNOLOGY
-
-  {
-    slug: 'dialysis',
-    title: 'Dialysis Technology',
-    cardTitle: 'Certificate in Dialysis Technology',
-    duration: '6 Months',
-    fee: 'Contact admissions for fee guidance',
-    entry: 'Certificate in a related healthcare field',
-    heroImage: '/images/dialysis.png',
-    summary:
-      'Develop technical knowledge and practical skills in dialysis processes, equipment handling, patient monitoring and renal care support.',
-    overview: [
-      'The Dialysis Technology programme introduces learners to dialysis processes and the use of medical equipment in renal care.',
-      'Students explore dialysis machine preparation, patient monitoring, infection prevention, documentation and the importance of safe clinical practices.',
-      'The programme is intended for learners with relevant healthcare qualifications.',
-      'German Language A1 training is included.'
-    ],
-    highlights: [
-      'Introduction to renal care and dialysis',
-      'Dialysis machine preparation',
-      'Equipment handling and maintenance principles',
-      'Patient monitoring',
-      'Infection prevention and control',
-      'Clinical documentation',
-      'German Language A1'
-    ],
-    entryRequirements: [
-      'Certificate in a related healthcare field'
-    ],
-    targetAudience: [
-      'Healthcare certificate holders',
-      'Healthcare professionals',
-      'Individuals with related healthcare qualifications'
-    ],
-    careerPaths: [
-      'Dialysis support services',
-      'Renal care support',
-      'Healthcare facilities'
-    ]
-  },
 
   // 8. ACLS AND BLS
 
