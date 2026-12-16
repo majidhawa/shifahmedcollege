@@ -292,7 +292,7 @@ function isValidMpesaPhone(phone: string) {
 }
 
 function isValidMpesaCode(code: string) {
-  return /^[A-Z0-9]{8,15}$/i.test(code.trim());
+  return /^[A-Z0-9]{8,20}$/i.test(code.trim());
 }
 
 function normalizePaymentStatus(
@@ -584,35 +584,6 @@ export function ApplyForm() {
         const normalizedStatus =
           normalizePaymentStatus(rawStatus);
 
-        const returnedCode =
-          payment.manualMpesaCode ||
-          payment.manual_mpesa_code ||
-          payment.mpesaCode ||
-          payment.transactionCode ||
-          result.manualMpesaCode ||
-          result.manual_mpesa_code ||
-          '';
-
-        if (returnedCode) {
-          setSubmittedMpesaCode(returnedCode);
-          setMpesaCode(returnedCode);
-        }
-
-        const returnedPhone =
-          payment.manualMpesaPhone ||
-          payment.manual_mpesa_phone ||
-          payment.phoneNumber ||
-          payment.phone ||
-          result.manualMpesaPhone ||
-          result.manual_mpesa_phone ||
-          '';
-
-        if (returnedPhone) {
-          setSubmittedMpesaPhone(returnedPhone);
-          setMpesaPhone(returnedPhone);
-          setPaymentPhoneNumber(returnedPhone);
-        }
-
         if (
           payment.amount !== undefined &&
           payment.amount !== null
@@ -646,13 +617,11 @@ export function ApplyForm() {
           rejectionReason
         );
 
-        if (
-          normalizedStatus === 'approved' ||
-          normalizedStatus === 'rejected'
-        ) {
-          if (intervalId) {
-            window.clearInterval(intervalId);
-          }
+        // Keep polling after rejection because the applicant may submit
+        // corrected details without remounting this component. Stop only
+        // after a verified payment approval.
+        if (normalizedStatus === 'approved' && intervalId) {
+          window.clearInterval(intervalId);
         }
       } catch (error) {
         console.error(
@@ -885,6 +854,20 @@ export function ApplyForm() {
 
     if (!validateStep()) return;
 
+    const code = mpesaCode.trim().toUpperCase();
+    const phone = normalizeMpesaPhone(mpesaPhone);
+
+    if (!isValidMpesaCode(code)) {
+      setPaymentError('Enter the M-Pesa transaction code from your confirmation message.');
+      return;
+    }
+
+    if (!isValidMpesaPhone(phone)) {
+      setPaymentError('Enter a valid Kenyan M-Pesa phone number used to make the payment.');
+      return;
+    }
+
+    setPaymentError('');
     setSubmitting(true);
     setSubmitError('');
 
@@ -943,6 +926,13 @@ export function ApplyForm() {
       for (const [key, value] of textFields) {
         formData.append(key, value);
       }
+
+      // Payment details are submitted together with the application.
+      // The server creates no application record without these details.
+      formData.append('mpesaCode', code);
+      formData.append('mpesaPhone', phone);
+      formData.append('manual_mpesa_code', code);
+      formData.append('manual_mpesa_phone', phone);
 
       if (data.idDocument) {
         formData.append(
@@ -1057,25 +1047,20 @@ export function ApplyForm() {
 
       setSubmittedApplication(application);
 
-      setMpesaCode('');
-      setSubmittedMpesaCode('');
+      setMpesaCode(code);
+      setSubmittedMpesaCode(code);
+      setMpesaPhone(phone);
+      setSubmittedMpesaPhone(phone);
 
-      setMpesaPhone(data.mobile || '');
-      setSubmittedMpesaPhone('');
-
-      setPaymentStatus('payment_pending');
-
+      setPaymentStatus('awaiting_approval');
       setPaymentSubmitting(false);
       setPaymentChecking(false);
-
       setPaymentApproved(false);
       setPaymentRejected(false);
       setPaymentRejectionReason('');
-
       setPaymentError('');
-
       setPaymentMessage(
-        'Your application details have been saved. Please pay the application fee and submit your M-Pesa transaction details for verification.'
+        'Your application and M-Pesa transaction details have been received. SMTC administration will verify the payment before the application proceeds.'
       );
 
       setMpesaReceipt('');
@@ -1295,12 +1280,16 @@ export function ApplyForm() {
       );
 
       /*
-       * Do not lock the fields when the server
-       * did not accept the verification request.
+       * A network failure does not prove that the server rejected
+       * the request. Keep the form locked while the status endpoint
+       * checks the backend, preventing accidental duplicate submissions.
+       * If the backend did not save the request, polling will return the
+       * application to payment_pending and unlock the fields.
        */
-      setPaymentStatus('payment_pending');
-      setPaymentRejected(false);
-      setPaymentApproved(false);
+      applyPaymentState('awaiting_approval');
+      setPaymentMessage(
+        'We could not confirm the submission response. We are checking your application status. Please do not submit the same transaction again.'
+      );
     } finally {
       setPaymentSubmitting(false);
     }
@@ -1557,7 +1546,7 @@ export function ApplyForm() {
                       setPaymentMessage('');
                     }}
                     placeholder="e.g. UH5021U1A2"
-                    maxLength={15}
+                    maxLength={20}
                     className={inputClass}
                   />
 
@@ -1610,7 +1599,7 @@ export function ApplyForm() {
 
                   <p className="mt-2 text-sm leading-6 text-yellow-800">
                     Your M-Pesa transaction details have
-                    been received successfully.
+                    been submitted successfully. Submission is not payment approval.
                   </p>
 
                   <p className="mt-3 text-sm leading-6 text-slate-600">
@@ -1756,7 +1745,7 @@ export function ApplyForm() {
                       setPaymentError('');
                     }}
                     placeholder="Enter corrected transaction code"
-                    maxLength={15}
+                    maxLength={20}
                     className={inputClass}
                   />
 
@@ -2911,6 +2900,18 @@ export function ApplyForm() {
 
               <FeeNotice />
 
+              <div className="rounded-2xl border border-slate-200 bg-white p-5">
+                <h3 className="text-lg font-extrabold text-slate-900">Payment confirmation details</h3>
+                <p className="mt-2 text-sm leading-6 text-slate-600">
+                  Pay KSh {APPLICATION_FEE.toLocaleString()} first. Then enter the transaction code and the phone number used for the payment. Your application will only be saved when you submit these details.
+                </p>
+                <label htmlFor="initial-mpesa-phone" className="mt-5 block text-sm font-bold text-slate-900">M-Pesa Phone Number *</label>
+                <input id="initial-mpesa-phone" type="tel" autoComplete="tel" value={mpesaPhone} onChange={(event) => { setMpesaPhone(event.target.value); setPaymentError(''); }} placeholder="e.g. 0712345678" maxLength={13} className={inputClass} required />
+                <label htmlFor="initial-mpesa-code" className="mt-4 block text-sm font-bold text-slate-900">M-Pesa Transaction Code *</label>
+                <input id="initial-mpesa-code" type="text" autoComplete="off" value={mpesaCode} onChange={(event) => { setMpesaCode(event.target.value.toUpperCase().replace(/\s/g, '')); setPaymentError(''); }} placeholder="Enter the code in your M-Pesa message" maxLength={20} className={inputClass} required />
+                {paymentError && <div className="mt-3"><Alert type="error">{paymentError}</Alert></div>}
+              </div>
+
               {submitError && (
                 <Alert type="error">
                   {submitError}
@@ -2923,11 +2924,7 @@ export function ApplyForm() {
                 </p>
 
                 <p className="mt-1 text-sm leading-6 text-green-700">
-                  Saving your application details does
-                  not complete the admission application
-                  process. You must pay the KSh 1,500
-                  application fee and receive payment
-                  approval from SMTC.
+                  Your application is not saved until you have paid the KSh 1,500 application fee and entered the M-Pesa transaction details above. Payment remains subject to verification by SMTC.
                 </p>
               </div>
             </div>
@@ -2966,8 +2963,8 @@ export function ApplyForm() {
               className={`${buttonBase} bg-yellow-500 text-slate-900 shadow-sm hover:bg-yellow-400`}
             >
               {submitting
-                ? 'Saving Application...'
-                : 'Save Application & Continue to Payment'}
+                ? 'Submitting Application & Payment Details...'
+                : 'Submit Application & Payment Details'}
             </button>
           )}
         </div>
@@ -3501,11 +3498,7 @@ function FeeNotice() {
           </p>
 
           <p className="mt-1 text-sm leading-6 text-slate-600">
-            The application record will be saved first.
-            You must then pay the application fee and
-            submit your M-Pesa transaction details for
-            administrator verification. Your application
-            will proceed after payment approval.
+Pay the application fee before submitting this form. Your application record is created only after you enter the M-Pesa transaction code and phone number. SMTC will verify the payment before your application proceeds.
           </p>
 
           <div className="mt-4 grid gap-3 sm:grid-cols-2">

@@ -1,3 +1,4 @@
+
 import { NextRequest, NextResponse } from 'next/server';
 import type { PoolClient } from 'pg';
 import pool from '@/lib/db';
@@ -5,6 +6,7 @@ import { requireAdmin } from '@/lib/admin-auth';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
+export const revalidate = 0;
 
 /* =========================================================
    TYPES
@@ -13,17 +15,13 @@ export const dynamic = 'force-dynamic';
 type Application = {
   id: number;
   application_number: string;
-
   first_name: string | null;
   middle_name: string | null;
   surname: string | null;
-
   course: string;
   intake: string;
-
   application_status: string | null;
   payment_status: string | null;
-
   created_at: string | Date;
 };
 
@@ -50,25 +48,12 @@ type CourseConfig = {
 /* =========================================================
    COURSE CODE MAPPING
 
-   Admission number format:
-
+   Format:
    SMTC/COURSECODE##/YYY
 
-   Examples:
-   SMTC/GEM01/026
-   SMTC/PMED02/026
-   SMTC/EMT01/026
-
-   IMPORTANT:
-   - All aliases in one configuration share the same
-     admission sequence.
-   - German A1, A2, B1 and B2 share the GEM sequence.
-   - Phlebotomy and Safe Phlebotomy share the PLE sequence.
-   - Caregiving Level 4 and the legacy Caregiving name
-     share the CG sequence.
-
-   Review the proposed new course codes against the
-   college's official admission-numbering policy.
+   German courses share GEM.
+   Phlebotomy courses share PLE.
+   Caregiving aliases share CG.
 ========================================================= */
 
 const COURSE_CONFIGS: CourseConfig[] = [
@@ -130,7 +115,7 @@ const COURSE_CONFIGS: CourseConfig[] = [
       'acls and bls',
     ],
   },
-    {
+  {
     code: 'GEM',
     aliases: [
       'german language',
@@ -184,7 +169,7 @@ function getCourseConfig(course: string): CourseConfig {
 
   if (!config) {
     throw new Error(
-      `Unsupported course "${course}". Please add its admission-code mapping before creating an admission.`,
+      `Unsupported course "${course}". Add its admission-code mapping before creating an admission.`,
     );
   }
 
@@ -213,9 +198,6 @@ function getFullName(application: Application): string {
 
 /* =========================================================
    APPLICATION YEAR
-
-   The admission year is based on applications.created_at,
-   not the date an administrator creates the admission.
 ========================================================= */
 
 function getApplicationYear(
@@ -248,16 +230,6 @@ function getShortYear(year: number): string {
 
 /* =========================================================
    BUILD ADMISSION NUMBER
-
-   Format:
-
-   SMTC/${courseCode}${sequence}/${shortYear}
-
-   Examples:
-
-   SMTC/GEM01/026
-   SMTC/PMED02/026
-   SMTC/EMT01/026
 ========================================================= */
 
 function buildAdmissionNumber(
@@ -269,7 +241,6 @@ function buildAdmissionNumber(
     throw new Error('Invalid admission sequence.');
   }
 
-  // 1 -> 01, 9 -> 09, 10 -> 10, 100 -> 100
   const sequencePart = String(sequence).padStart(2, '0');
 
   return `SMTC/${courseCode}${sequencePart}/${getShortYear(year)}`;
@@ -277,8 +248,6 @@ function buildAdmissionNumber(
 
 /* =========================================================
    ADMISSION SELECT
-
-   Reused when retrieving an existing admission.
 ========================================================= */
 
 const ADMISSION_SELECT = `
@@ -299,36 +268,55 @@ const ADMISSION_SELECT = `
 `;
 
 /* =========================================================
+   AUTHENTICATION HELPER
+========================================================= */
+
+async function authorizeAdmin() {
+  const admin = await requireAdmin();
+
+  if (!admin) {
+    return null;
+  }
+
+  return admin;
+}
+
+/* =========================================================
    GET /api/admin/admissions
 
-   Returns all admissions.
+   Returns existing admissions.
 ========================================================= */
 
 export async function GET() {
   try {
-    await requireAdmin();
+    const admin = await authorizeAdmin();
+
+    if (!admin) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: 'Unauthorized. Administrator access is required.',
+        },
+        { status: 401 },
+      );
+    }
 
     const result = await pool.query<Admission>(`
       ${ADMISSION_SELECT}
-      ORDER BY created_at DESC
+      ORDER BY created_at DESC, id DESC
     `);
 
     return NextResponse.json({
       success: true,
       admissions: result.rows,
     });
-  } catch (error: any) {
-    console.error(
-      'GET /api/admin/admissions error:',
-      error,
-    );
+  } catch (error) {
+    console.error('GET /api/admin/admissions failed:', error);
 
     return NextResponse.json(
       {
         success: false,
-        error:
-          error?.message ||
-          'Failed to load admissions.',
+        error: 'Failed to load admissions.',
       },
       { status: 500 },
     );
@@ -341,28 +329,18 @@ export async function GET() {
    Creates an admission for an approved and paid
    application.
 
-   Request body:
-
+   Request:
    {
      "application_id": 74
    }
 
-   IMPORTANT:
-
-   This endpoint does NOT generate the admission-letter PDF.
-
-   The admission letter is generated and permanently saved
-   by:
-
+   Admission letter generation remains handled by:
    /api/admin/admissions/[id]/letter
-
-   The administrator can generate the letter after the
-   admission has been created.
 ========================================================= */
 
 export async function POST(request: NextRequest) {
   let client: PoolClient | null = null;
-
+  let transactionStarted = false;
   let applicationId: number | null = null;
 
   try {
@@ -370,15 +348,23 @@ export async function POST(request: NextRequest) {
        AUTHENTICATION
     ===================================================== */
 
-    await requireAdmin();
+    const admin = await authorizeAdmin();
 
-    client = await pool.connect();
+    if (!admin) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: 'Unauthorized. Administrator access is required.',
+        },
+        { status: 401 },
+      );
+    }
 
     /* =====================================================
-       READ REQUEST BODY
+       REQUEST BODY
     ===================================================== */
 
-    let body: any;
+    let body: unknown;
 
     try {
       body = await request.json();
@@ -392,10 +378,16 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    applicationId = Number(body?.application_id);
+    const rawApplicationId =
+      (body as { application_id?: unknown })?.application_id;
+
+    applicationId = Number(rawApplicationId);
 
     if (
-      !Number.isInteger(applicationId) ||
+      rawApplicationId === undefined ||
+      rawApplicationId === null ||
+      String(rawApplicationId).trim() === '' ||
+      !Number.isSafeInteger(applicationId) ||
       applicationId <= 0
     ) {
       return NextResponse.json(
@@ -408,16 +400,16 @@ export async function POST(request: NextRequest) {
     }
 
     /* =====================================================
-       BEGIN TRANSACTION
+       CONNECT AND BEGIN TRANSACTION
     ===================================================== */
 
+    client = await pool.connect();
+
     await client.query('BEGIN');
+    transactionStarted = true;
 
     /* =====================================================
        LOCK APPLICATION
-
-       Prevents simultaneous requests from creating
-       duplicate admissions for the same application.
     ===================================================== */
 
     const applicationResult =
@@ -441,11 +433,9 @@ export async function POST(request: NextRequest) {
         [applicationId],
       );
 
-    if (
-      !applicationResult.rowCount ||
-      !applicationResult.rows[0]
-    ) {
+    if (!applicationResult.rows[0]) {
       await client.query('ROLLBACK');
+      transactionStarted = false;
 
       return NextResponse.json(
         {
@@ -459,7 +449,9 @@ export async function POST(request: NextRequest) {
     const application = applicationResult.rows[0];
 
     /* =====================================================
-       CHECK APPLICATION STATUS
+       CHECK APPLICATION APPROVAL
+
+       An application must first be approved by admissions.
     ===================================================== */
 
     const applicationStatus = String(
@@ -470,6 +462,7 @@ export async function POST(request: NextRequest) {
 
     if (applicationStatus !== 'approved') {
       await client.query('ROLLBACK');
+      transactionStarted = false;
 
       return NextResponse.json(
         {
@@ -482,7 +475,10 @@ export async function POST(request: NextRequest) {
     }
 
     /* =====================================================
-       CHECK PAYMENT STATUS
+       CHECK VERIFIED PAYMENT
+
+       Only the payment approval workflow should change
+       payment_status to paid.
     ===================================================== */
 
     const paymentStatus = String(
@@ -493,23 +489,22 @@ export async function POST(request: NextRequest) {
 
     if (paymentStatus !== 'paid') {
       await client.query('ROLLBACK');
+      transactionStarted = false;
 
       return NextResponse.json(
         {
           success: false,
           error:
-            'The application payment must be marked as Paid before an admission can be created.',
+            'The application payment must be verified and marked as paid before creating an admission.',
         },
         { status: 400 },
       );
     }
 
     /* =====================================================
-       CHECK FOR EXISTING ADMISSION
+       CHECK EXISTING ADMISSION
 
-       An existing admission number is permanent.
-       Never generate a replacement number for the same
-       application.
+       Preserve the original admission number.
     ===================================================== */
 
     const existingResult =
@@ -523,13 +518,11 @@ export async function POST(request: NextRequest) {
         [applicationId],
       );
 
-    if (
-      existingResult.rowCount &&
-      existingResult.rows[0]
-    ) {
+    if (existingResult.rows[0]) {
       const existing = existingResult.rows[0];
 
       await client.query('COMMIT');
+      transactionStarted = false;
 
       return NextResponse.json({
         success: true,
@@ -542,36 +535,14 @@ export async function POST(request: NextRequest) {
     }
 
     /* =====================================================
-       RESOLVE COURSE CODE
-
-       Uses the actual course names submitted by ApplyForm.
-
-       Aliases belonging to the same code share one
-       admission sequence.
+       COURSE CODE
     ===================================================== */
 
-    let courseConfig: CourseConfig;
-
-    try {
-      courseConfig = getCourseConfig(application.course);
-    } catch (error: any) {
-      await client.query('ROLLBACK');
-
-      return NextResponse.json(
-        {
-          success: false,
-          error:
-            error?.message ||
-            'The selected course does not have an admission code.',
-        },
-        { status: 400 },
-      );
-    }
-
+    const courseConfig = getCourseConfig(application.course);
     const courseCode = courseConfig.code;
 
     const courseAliases = courseConfig.aliases.map(
-      (alias) => normalizeCourse(alias),
+      normalizeCourse,
     );
 
     /* =====================================================
@@ -585,18 +556,8 @@ export async function POST(request: NextRequest) {
     /* =====================================================
        ADVISORY LOCK
 
-       Locks the course-code/year combination.
-
-       Examples:
-
-       GEM:2026
-       PMED:2026
-       EMT:2026
-       CG:2026
-
-       This prevents concurrent applications belonging
-       to the same course sequence from receiving the
-       same admission number.
+       Serializes admission-number allocation for the
+       same course code and application year.
     ===================================================== */
 
     const lockKey = `${courseCode}:${applicationYear}`;
@@ -611,30 +572,13 @@ export async function POST(request: NextRequest) {
     );
 
     /* =====================================================
-       DETERMINE ADMISSION SEQUENCE
+       DETERMINE SEQUENCE
 
-       Sequence is based on:
+       The sequence follows application submission order,
+       not administrator approval order.
 
-       1. Course-code group
-       2. Application submission year
-       3. applications.created_at
-       4. applications.id as tie-breaker
-
-       The sequence is NOT based on when the administrator
-       creates the admission.
-
-       Example:
-
-       Application A submitted first -> GEM01
-       Application B submitted second -> GEM02
-       Application C submitted third -> GEM03
-
-       Even if Application C is approved first, it retains
-       its position according to submission order.
-
-       All course aliases sharing a code are counted
-       together. For example, German A1, A2, B1 and B2
-       share the GEM sequence.
+       All aliases sharing a course code are counted
+       together.
     ===================================================== */
 
     const sequenceResult = await client.query<{
@@ -645,15 +589,13 @@ export async function POST(request: NextRequest) {
           COUNT(*) + 1 AS sequence
         FROM applications a
         WHERE
-          LOWER(BTRIM(a.course)) = ANY($1::text[])
+          LOWER(BTRIM(REGEXP_REPLACE(a.course, '\\s+', ' ', 'g')))
+            = ANY($1::text[])
 
-          AND EXTRACT(
-            YEAR FROM a.created_at
-          ) = $2
+          AND EXTRACT(YEAR FROM a.created_at) = $2
 
           AND (
             a.created_at < $3
-
             OR (
               a.created_at = $3
               AND a.id < $4
@@ -669,20 +611,17 @@ export async function POST(request: NextRequest) {
     );
 
     const sequence = Number(
-      sequenceResult.rows[0]?.sequence || 1,
+      sequenceResult.rows[0]?.sequence ?? 1,
     );
 
-    if (
-      !Number.isInteger(sequence) ||
-      sequence <= 0
-    ) {
+    if (!Number.isSafeInteger(sequence) || sequence <= 0) {
       throw new Error(
         'Failed to determine the admission sequence.',
       );
     }
 
     /* =====================================================
-       BUILD PERMANENT ADMISSION NUMBER
+       GENERATE ADMISSION NUMBER
     ===================================================== */
 
     const admissionNumber = buildAdmissionNumber(
@@ -705,11 +644,6 @@ export async function POST(request: NextRequest) {
 
     /* =====================================================
        CREATE ADMISSION
-
-       Admission-letter fields remain NULL.
-
-       The separate admission-letter API generates and
-       saves the PDF when the administrator requests it.
     ===================================================== */
 
     const insertResult =
@@ -772,19 +706,17 @@ export async function POST(request: NextRequest) {
     }
 
     /* =====================================================
-       SYNCHRONISE APPLICATION ADMISSION NUMBER
+       SYNCHRONIZE APPLICATION ADMISSION NUMBER
 
-       admissions.admission_number remains authoritative.
+       This is optional. A failed synchronization must
+       not invalidate a successfully created admission.
 
-       A SAVEPOINT is used because PostgreSQL marks a
-       transaction as failed when a SQL statement fails.
-
-       Without a savepoint, a failed optional UPDATE could
-       cause the admission INSERT to be rolled back even
-       though the code continues towards COMMIT.
+       The savepoint protects the main transaction.
     ===================================================== */
 
-    await client.query('SAVEPOINT sync_admission_number');
+    await client.query(
+      'SAVEPOINT sync_admission_number',
+    );
 
     try {
       await client.query(
@@ -799,7 +731,7 @@ export async function POST(request: NextRequest) {
       await client.query(
         'RELEASE SAVEPOINT sync_admission_number',
       );
-    } catch (syncError) {
+    } catch {
       await client.query(
         'ROLLBACK TO SAVEPOINT sync_admission_number',
       );
@@ -807,21 +739,17 @@ export async function POST(request: NextRequest) {
       await client.query(
         'RELEASE SAVEPOINT sync_admission_number',
       );
-
-      console.warn(
-        'Could not synchronize applications.admission_number. The admission record will still be created:',
-        syncError,
-      );
     }
 
     /* =====================================================
-       COMMIT TRANSACTION
+       COMMIT
     ===================================================== */
 
     await client.query('COMMIT');
+    transactionStarted = false;
 
     /* =====================================================
-       SUCCESS RESPONSE
+       SUCCESS
     ===================================================== */
 
     return NextResponse.json(
@@ -835,36 +763,35 @@ export async function POST(request: NextRequest) {
       },
       { status: 201 },
     );
-  } catch (error: any) {
+  } catch (error: unknown) {
     /* =====================================================
        ROLLBACK
     ===================================================== */
 
-    if (client) {
+    if (client && transactionStarted) {
       try {
         await client.query('ROLLBACK');
       } catch {
         // Ignore rollback errors.
       }
+
+      transactionStarted = false;
     }
 
-    console.error(
-      'POST /api/admin/admissions error:',
-      error,
-    );
+    const dbError = error as {
+      code?: string;
+      message?: string;
+    };
 
     /* =====================================================
        HANDLE DUPLICATE ADMISSION
 
-       If a unique constraint is triggered, check whether
-       another request has already created an admission
-       for this application.
-
-       Return that existing admission rather than
-       generating another admission number.
+       A unique constraint should exist on admissions.application_id.
+       If another request already created the admission,
+       return that record.
     ===================================================== */
 
-    if (error?.code === '23505' && applicationId) {
+    if (dbError?.code === '23505' && applicationId) {
       try {
         const existingResult =
           await pool.query<Admission>(
@@ -876,41 +803,35 @@ export async function POST(request: NextRequest) {
             [applicationId],
           );
 
-        if (
-          existingResult.rowCount &&
-          existingResult.rows[0]
-        ) {
+        if (existingResult.rows[0]) {
           const existing = existingResult.rows[0];
 
           return NextResponse.json({
             success: true,
             existing: true,
             admission: existing,
-            has_letter: Boolean(
-              existing.admission_letter_path,
-            ),
+            has_letter: Boolean(existing.admission_letter_path),
             message:
               'An admission already exists for this application. The existing admission number has been preserved.',
           });
         }
-      } catch (lookupError) {
-        console.error(
-          'Failed to retrieve existing admission after unique constraint:',
-          lookupError,
-        );
+      } catch {
+        // Continue to the generic error response.
       }
     }
 
-    /* =====================================================
-       FINAL ERROR RESPONSE
-    ===================================================== */
+    console.error(
+      'POST /api/admin/admissions failed:',
+      dbError?.code || 'UNKNOWN_ERROR',
+    );
 
     return NextResponse.json(
       {
         success: false,
         error:
-          error?.message ||
-          'Failed to create admission.',
+          dbError?.code === '23505'
+            ? 'A duplicate admission record or admission number was detected. Please check the existing admissions.'
+            : 'Failed to create admission. Please try again or contact the system administrator.',
       },
       { status: 500 },
     );

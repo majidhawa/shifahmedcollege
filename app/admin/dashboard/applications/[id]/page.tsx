@@ -1,3 +1,4 @@
+
 'use client';
 
 import {
@@ -23,6 +24,10 @@ import {
   Phone,
   User,
   XCircle,
+  RefreshCw,
+  CreditCard,
+  Clock,
+  AlertCircle,
 } from 'lucide-react';
 
 /* =========================================================
@@ -108,14 +113,12 @@ type Application = {
   guardian_mobile: string;
   guardian_email: string;
 
-  // Existing uploaded documents
   id_document: UploadedDocument | null;
   kcse_certificate: UploadedDocument | null;
   passport_photo: UploadedDocument | null;
   previous_qualification_certificate: UploadedDocument | null;
   academic_transcripts: UploadedDocument | null;
 
-  // Optional supporting documents
   supporting_documents?: SupportingDocuments | null;
   supportingDocuments?: SupportingDocuments | null;
 
@@ -186,47 +189,78 @@ function formatFileSize(size?: number | null) {
   return `${(size / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+function normalizeStatus(status?: string | null) {
+  return String(status || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_');
+}
+
 function isApproved(status?: string | null) {
-  return (
-    String(status || '')
-      .trim()
-      .toLowerCase() === 'approved'
-  );
+  return normalizeStatus(status) === 'approved';
+}
+
+function isRejected(status?: string | null) {
+  return normalizeStatus(status) === 'rejected';
 }
 
 function isPaid(status?: string | null) {
-  return (
-    String(status || '')
-      .trim()
-      .toLowerCase() === 'paid'
-  );
+  return normalizeStatus(status) === 'paid';
 }
 
 function isActive(status?: string | null) {
-  return (
-    String(status || '')
-      .trim()
-      .toLowerCase() === 'active'
-  );
+  return normalizeStatus(status) === 'active';
+}
+
+function isAwaitingPaymentApproval(status?: string | null) {
+  return [
+    'awaiting_approval',
+    'awaiting_verification',
+    'verification_pending',
+    'pending_verification',
+    'submitted',
+  ].includes(normalizeStatus(status));
+}
+
+function isPaymentRejected(status?: string | null) {
+  return normalizeStatus(status) === 'rejected';
+}
+
+function paymentStatusLabel(status?: string | null) {
+  const normalized = normalizeStatus(status);
+
+  if (normalized === 'paid') return 'Paid';
+
+  if (isAwaitingPaymentApproval(status)) {
+    return 'Awaiting Verification';
+  }
+
+  if (normalized === 'rejected') {
+    return 'Payment Rejected';
+  }
+
+  if (
+    normalized === 'pending_payment' ||
+    normalized === 'payment_pending' ||
+    normalized === 'pending' ||
+    normalized === 'unpaid' ||
+    !normalized
+  ) {
+    return 'Payment Pending';
+  }
+
+  return String(status || 'Unknown');
+}
+
+function applicationStatusLabel(status?: string | null) {
+  if (isApproved(status)) return 'Approved';
+  if (isRejected(status)) return 'Rejected';
+
+  return 'Pending Review';
 }
 
 /* =========================================================
    DOCUMENT NORMALIZATION
-
-   Supports both formats:
-
-   1. Legacy string:
-      "/uploads/applications/document.pdf"
-
-   2. Current object:
-      {
-        name: "Birth Certificate.pdf",
-        url: "/uploads/applications/document.pdf",
-        mimeType: "application/pdf",
-        size: 123456
-      }
-
-   Also accepts "path" as a fallback for "url".
 ========================================================= */
 
 function normalizeUploadedDocument(
@@ -235,7 +269,7 @@ function normalizeUploadedDocument(
   if (typeof value === 'string') {
     const trimmed = value.trim();
 
-    return trimmed ? trimmed : null;
+    return trimmed || null;
   }
 
   if (
@@ -255,9 +289,7 @@ function normalizeUploadedDocument(
         ? document.path.trim()
         : '';
 
-  if (!url) {
-    return null;
-  }
+  if (!url) return null;
 
   return {
     name:
@@ -284,9 +316,7 @@ function normalizeUploadedDocument(
 function normalizeDocumentArray(
   value: unknown
 ): UploadedDocument[] {
-  if (!Array.isArray(value)) {
-    return [];
-  }
+  if (!Array.isArray(value)) return [];
 
   return value
     .map(normalizeUploadedDocument)
@@ -301,8 +331,6 @@ function normalizeSupportingDocuments(
 ): SupportingDocuments {
   let documents = value;
 
-  // PostgreSQL JSONB may arrive as an object.
-  // Some API implementations may return it as a JSON string.
   if (typeof documents === 'string') {
     try {
       documents = JSON.parse(documents);
@@ -415,13 +443,17 @@ function InfoRow({
   value?: string | number | null;
 }) {
   return (
-    <div>
+    <div className="min-w-0">
       <p className="text-xs font-semibold uppercase tracking-wide text-slate-400">
         {label}
       </p>
 
       <p className="mt-1 break-words text-sm font-medium text-slate-700">
-        {value || '—'}
+        {value !== null &&
+        value !== undefined &&
+        String(value).trim() !== ''
+          ? value
+          : '—'}
       </p>
     </div>
   );
@@ -455,9 +487,6 @@ function Section({
 
 /* =========================================================
    DOCUMENT CARD
-
-   Displays uploaded documents regardless of whether the
-   API returns a URL string or an object containing metadata.
 ========================================================= */
 
 function DocumentCard({
@@ -528,7 +557,6 @@ function DocumentCard({
         className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-brand-green px-3 py-2 text-xs font-bold text-white transition hover:bg-brand-dark"
       >
         View
-
         <ExternalLink className="h-3.5 w-3.5" />
       </a>
     </div>
@@ -537,8 +565,6 @@ function DocumentCard({
 
 /* =========================================================
    MULTIPLE DOCUMENTS
-
-   Displays every uploaded file in an array.
 ========================================================= */
 
 function MultipleDocumentCards({
@@ -589,144 +615,173 @@ export default function ApplicationDetailsPage() {
   const [admission, setAdmission] =
     useState<Admission | null>(null);
 
-  const [loading, setLoading] =
-    useState(true);
+  const [loading, setLoading] = useState(true);
+  const [actionLoading, setActionLoading] = useState(false);
+  const [admissionLoading, setAdmissionLoading] = useState(false);
+  const [letterLoading, setLetterLoading] = useState(false);
 
-  const [actionLoading, setActionLoading] =
-    useState(false);
-
-  const [admissionLoading, setAdmissionLoading] =
-    useState(false);
-
-  const [letterLoading, setLetterLoading] =
-    useState(false);
-
-  const [error, setError] =
-    useState('');
-
-  const [success, setSuccess] =
-    useState('');
+  const [error, setError] = useState('');
+  const [success, setSuccess] = useState('');
 
   /* =======================================================
      LOAD APPLICATION
   ======================================================= */
 
-  const loadApplication = useCallback(
-    async () => {
-      if (!id) return;
+  const loadApplication = useCallback(async () => {
+    if (!id) {
+      setError('Application ID is missing.');
+      setLoading(false);
+      return;
+    }
 
-      try {
-        setLoading(true);
-        setError('');
+    try {
+      setLoading(true);
+      setError('');
 
-        const response = await fetch(
-          `/api/admin/applications/${encodeURIComponent(id)}`,
-          {
-            cache: 'no-store',
-          }
-        );
-
-        const data = await response.json();
-
-        if (!response.ok || !data.success) {
-          throw new Error(
-            data.message ||
-              'Unable to load application.'
-          );
+      const response = await fetch(
+        `/api/admin/applications/${encodeURIComponent(id)}`,
+        {
+          method: 'GET',
+          cache: 'no-store',
+          headers: {
+            Accept: 'application/json',
+          },
         }
+      );
 
-        const receivedApplication =
-          data.application as Application;
+      const data = await response.json().catch(() => null);
 
-        const supportingDocuments =
-          normalizeSupportingDocuments(
-            receivedApplication.supporting_documents ??
-              receivedApplication.supportingDocuments
-          );
-
-        setApplication({
-          ...receivedApplication,
-          supporting_documents: supportingDocuments,
-          supportingDocuments,
-        });
-      } catch (err) {
-        console.error(
-          'LOAD APPLICATION ERROR:',
-          err
+      if (!response.ok || !data?.success || !data?.application) {
+        throw new Error(
+          data?.message ||
+            'Unable to load application.'
         );
-
-        setError(
-          err instanceof Error
-            ? err.message
-            : 'Unable to load application.'
-        );
-      } finally {
-        setLoading(false);
       }
-    },
-    [id]
-  );
+
+      const receivedApplication =
+        data.application as Application;
+
+      const supportingDocuments =
+        normalizeSupportingDocuments(
+          receivedApplication.supporting_documents ??
+            receivedApplication.supportingDocuments
+        );
+
+      setApplication({
+        ...receivedApplication,
+        supporting_documents: supportingDocuments,
+        supportingDocuments,
+      });
+    } catch (err) {
+      console.error('LOAD APPLICATION ERROR:', err);
+
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to load application.'
+      );
+
+      setApplication(null);
+    } finally {
+      setLoading(false);
+    }
+  }, [id]);
 
   /* =======================================================
      LOAD EXISTING ADMISSION
   ======================================================= */
 
-  const loadAdmission = useCallback(
-    async () => {
-      if (!id) return;
+  const loadAdmission = useCallback(async () => {
+    if (!id) return;
 
-      try {
-        const response = await fetch(
-          `/api/admin/admissions/application/${encodeURIComponent(id)}`,
-          {
-            cache: 'no-store',
-          }
-        );
-
-        if (response.status === 404) {
-          setAdmission(null);
-          return;
+    try {
+      const response = await fetch(
+        `/api/admin/admissions/application/${encodeURIComponent(id)}`,
+        {
+          method: 'GET',
+          cache: 'no-store',
+          headers: {
+            Accept: 'application/json',
+          },
         }
+      );
 
-        const data = await response.json();
-
-        if (response.ok && data.success) {
-          setAdmission(data.admission);
-        }
-      } catch (err) {
-        console.error(
-          'LOAD ADMISSION ERROR:',
-          err
-        );
+      if (response.status === 404) {
+        setAdmission(null);
+        return;
       }
-    },
-    [id]
-  );
+
+      const data = await response.json().catch(() => null);
+
+      if (!response.ok || !data?.success) {
+        if (response.status !== 404) {
+          console.error(
+            'ADMISSION RESPONSE ERROR:',
+            data?.message || 'Unable to load admission.'
+          );
+        }
+
+        return;
+      }
+
+      setAdmission(data.admission || null);
+    } catch (err) {
+      console.error('LOAD ADMISSION ERROR:', err);
+    }
+  }, [id]);
 
   /* =======================================================
      INITIAL LOAD
   ======================================================= */
 
   useEffect(() => {
-    loadApplication();
-    loadAdmission();
-  }, [
-    loadApplication,
-    loadAdmission,
-  ]);
+    void loadApplication();
+    void loadAdmission();
+  }, [loadApplication, loadAdmission]);
+
+  /* =======================================================
+     REFRESH
+  ======================================================= */
+
+  async function refreshDetails() {
+    setSuccess('');
+    setError('');
+
+    await Promise.all([
+      loadApplication(),
+      loadAdmission(),
+    ]);
+  }
 
   /* =======================================================
      UPDATE APPLICATION STATUS
+
+     This endpoint must update application_status only.
+     It must never modify payment_status.
   ======================================================= */
 
   async function updateStatus(
     newStatus: 'Approved' | 'Rejected'
   ) {
-    if (!application) return;
+    if (!application || actionLoading) return;
+
+    if (
+      newStatus === 'Approved' &&
+      isApproved(application.application_status)
+    ) {
+      return;
+    }
+
+    if (
+      newStatus === 'Rejected' &&
+      isRejected(application.application_status)
+    ) {
+      return;
+    }
 
     const confirmed = window.confirm(
       newStatus === 'Approved'
-        ? 'Are you sure you want to approve this application?'
+        ? 'Are you sure you want to approve this application? This will not automatically approve its payment.'
         : 'Are you sure you want to reject this application?'
     );
 
@@ -744,6 +799,7 @@ export default function ApplicationDetailsPage() {
 
           headers: {
             'Content-Type': 'application/json',
+            Accept: 'application/json',
           },
 
           body: JSON.stringify({
@@ -752,39 +808,50 @@ export default function ApplicationDetailsPage() {
         }
       );
 
-      const data = await response.json();
+      const data = await response.json().catch(() => null);
 
-      if (!response.ok || !data.success) {
+      if (!response.ok || !data?.success) {
         throw new Error(
-          data.message ||
+          data?.message ||
             'Unable to update application.'
         );
       }
 
-      const updatedApplication =
-        data.application as Application;
+      if (data.application) {
+        const updatedApplication =
+          data.application as Application;
 
-      const supportingDocuments =
-        normalizeSupportingDocuments(
-          updatedApplication?.supporting_documents ??
-            updatedApplication?.supportingDocuments ??
-            application.supporting_documents ??
-            application.supportingDocuments
-        );
+        const supportingDocuments =
+          normalizeSupportingDocuments(
+            updatedApplication.supporting_documents ??
+              updatedApplication.supportingDocuments ??
+              application.supporting_documents ??
+              application.supportingDocuments
+          );
 
-      setApplication({
-        ...application,
-        ...updatedApplication,
-        supporting_documents: supportingDocuments,
-        supportingDocuments,
-      });
+        setApplication({
+          ...application,
+          ...updatedApplication,
+
+          // Keep payment state from the original record if
+          // the PATCH response does not return it.
+          payment_status:
+            updatedApplication.payment_status ??
+            application.payment_status,
+
+          supporting_documents: supportingDocuments,
+          supportingDocuments,
+        });
+      } else {
+        await loadApplication();
+      }
 
       await loadAdmission();
 
       setSuccess(
         newStatus === 'Approved'
-          ? 'Application approved successfully. The admission letter is now available if an active admission exists.'
-          : 'Application rejected successfully. The admission letter is no longer available for download.'
+          ? 'Application approved successfully. Payment verification remains a separate process.'
+          : 'Application rejected successfully.'
       );
     } catch (err) {
       console.error(
@@ -804,32 +871,33 @@ export default function ApplicationDetailsPage() {
 
   /* =======================================================
      CREATE ADMISSION
+
+     Both conditions are required:
+     1. Application approved
+     2. Application fee paid
   ======================================================= */
 
   async function createAdmission() {
-    if (!application) return;
+    if (!application || admissionLoading) return;
 
-    if (
-      !isApproved(
-        application.application_status
-      )
-    ) {
+    if (!isApproved(application.application_status)) {
       setError(
         'The application must be approved before creating an admission.'
       );
-
       return;
     }
 
-    if (
-      !isPaid(
-        application.payment_status
-      )
-    ) {
+    if (!isPaid(application.payment_status)) {
       setError(
-        'The application fee must be paid before creating an admission.'
+        'The application fee must be verified and marked as paid before creating an admission.'
       );
+      return;
+    }
 
+    if (admission) {
+      setError(
+        'An admission already exists for this application.'
+      );
       return;
     }
 
@@ -851,6 +919,7 @@ export default function ApplicationDetailsPage() {
 
           headers: {
             'Content-Type': 'application/json',
+            Accept: 'application/json',
           },
 
           body: JSON.stringify({
@@ -859,28 +928,27 @@ export default function ApplicationDetailsPage() {
         }
       );
 
-      const data = await response.json();
+      const data = await response.json().catch(() => null);
 
-      if (!response.ok || !data.success) {
+      if (!response.ok || !data?.success) {
         throw new Error(
-          data.message ||
+          data?.message ||
             'Unable to create admission.'
         );
       }
 
-      setAdmission(data.admission);
+      if (data.admission) {
+        setAdmission(data.admission);
+      }
+
+      await loadAdmission();
 
       setSuccess(
         data.message ||
           'Admission created successfully.'
       );
-
-      await loadAdmission();
     } catch (err) {
-      console.error(
-        'CREATE ADMISSION ERROR:',
-        err
-      );
+      console.error('CREATE ADMISSION ERROR:', err);
 
       setError(
         err instanceof Error
@@ -897,37 +965,28 @@ export default function ApplicationDetailsPage() {
   ======================================================= */
 
   async function downloadAdmissionLetter() {
-    if (!application) return;
+    if (!application || !admission || letterLoading) {
+      return;
+    }
 
-    if (
-      !isApproved(
-        application.application_status
-      )
-    ) {
+    if (!isApproved(application.application_status)) {
       setError(
         'The admission letter can only be downloaded after the application has been approved.'
       );
-
       return;
     }
 
-    if (!admission) {
+    if (!isPaid(application.payment_status)) {
       setError(
-        'An admission must be created before the admission letter can be downloaded.'
+        'The application fee must be verified before downloading the admission letter.'
       );
-
       return;
     }
 
-    if (
-      !isActive(
-        admission.admission_status
-      )
-    ) {
+    if (!isActive(admission.admission_status)) {
       setError(
         'The admission must be active before the admission letter can be downloaded.'
       );
-
       return;
     }
 
@@ -955,7 +1014,7 @@ export default function ApplicationDetailsPage() {
             message = data.message;
           }
         } catch {
-          // Server returned a non-JSON error.
+          // Server returned a non-JSON response.
         }
 
         throw new Error(message);
@@ -970,9 +1029,7 @@ export default function ApplicationDetailsPage() {
       }
 
       const contentDisposition =
-        response.headers.get(
-          'Content-Disposition'
-        );
+        response.headers.get('Content-Disposition');
 
       let filename =
         `SMTC-Admission-Letter-${admission.admission_number}.pdf`;
@@ -980,30 +1037,31 @@ export default function ApplicationDetailsPage() {
       if (contentDisposition) {
         const filenameMatch =
           contentDisposition.match(
-            /filename="([^"]+)"/i
+            /filename\*?=(?:UTF-8'')?["']?([^"';]+)["']?/i
           );
 
         if (filenameMatch?.[1]) {
-          filename = filenameMatch[1];
+          filename = decodeURIComponent(
+            filenameMatch[1].trim()
+          );
         }
       }
 
       const blobUrl =
         window.URL.createObjectURL(blob);
 
-      const link =
-        document.createElement('a');
+      const link = document.createElement('a');
 
       link.href = blobUrl;
       link.download = filename;
 
       document.body.appendChild(link);
-
       link.click();
-
       link.remove();
 
-      window.URL.revokeObjectURL(blobUrl);
+      window.setTimeout(() => {
+        window.URL.revokeObjectURL(blobUrl);
+      }, 1000);
 
       await loadAdmission();
 
@@ -1013,10 +1071,7 @@ export default function ApplicationDetailsPage() {
           : 'Admission letter generated, saved and downloaded successfully.'
       );
     } catch (err) {
-      console.error(
-        'ADMISSION LETTER ERROR:',
-        err
-      );
+      console.error('ADMISSION LETTER ERROR:', err);
 
       setError(
         err instanceof Error
@@ -1065,13 +1120,24 @@ export default function ApplicationDetailsPage() {
               'The requested application could not be found.'}
           </p>
 
-          <Link
-            href="/admin/dashboard/applications"
-            className="mt-6 inline-flex items-center gap-2 rounded-xl bg-brand-green px-4 py-2.5 text-sm font-bold text-white"
-          >
-            <ArrowLeft className="h-4 w-4" />
-            Back to Applications
-          </Link>
+          <div className="mt-6 flex flex-col justify-center gap-3 sm:flex-row">
+            <button
+              type="button"
+              onClick={() => void loadApplication()}
+              className="inline-flex items-center justify-center gap-2 rounded-xl border border-red-200 bg-white px-4 py-2.5 text-sm font-bold text-red-700"
+            >
+              <RefreshCw className="h-4 w-4" />
+              Try Again
+            </button>
+
+            <Link
+              href="/admin/dashboard/applications"
+              className="inline-flex items-center justify-center gap-2 rounded-xl bg-brand-green px-4 py-2.5 text-sm font-bold text-white"
+            >
+              <ArrowLeft className="h-4 w-4" />
+              Back to Applications
+            </Link>
+          </div>
         </div>
       </div>
     );
@@ -1084,8 +1150,17 @@ export default function ApplicationDetailsPage() {
   const applicationApproved =
     isApproved(application.application_status);
 
+  const applicationRejected =
+    isRejected(application.application_status);
+
   const paymentPaid =
     isPaid(application.payment_status);
+
+  const paymentAwaitingApproval =
+    isAwaitingPaymentApproval(application.payment_status);
+
+  const paymentRejected =
+    isPaymentRejected(application.payment_status);
 
   const admissionActive =
     isActive(admission?.admission_status);
@@ -1093,11 +1168,17 @@ export default function ApplicationDetailsPage() {
   const admissionLetterSaved =
     Boolean(admission?.admission_letter_path);
 
+  const canCreateAdmission =
+    applicationApproved &&
+    paymentPaid &&
+    !admission;
+
   const canDownloadAdmissionLetter =
     Boolean(
       applicationApproved &&
-        admission &&
-        admissionActive
+      paymentPaid &&
+      admission &&
+      admissionActive
     );
 
   const supportingDocuments =
@@ -1117,21 +1198,28 @@ export default function ApplicationDetailsPage() {
     <div className="px-4 py-8 sm:px-6 lg:px-8">
       <div className="mx-auto max-w-7xl">
 
-        {/* =================================================
-            BACK
-        ================================================== */}
+        {/* BACK AND REFRESH */}
 
-        <Link
-          href="/admin/dashboard/applications"
-          className="inline-flex items-center gap-2 text-sm font-semibold text-slate-500 transition hover:text-brand-green"
-        >
-          <ArrowLeft className="h-4 w-4" />
-          Back to Applications
-        </Link>
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <Link
+            href="/admin/dashboard/applications"
+            className="inline-flex items-center gap-2 text-sm font-semibold text-slate-500 transition hover:text-brand-green"
+          >
+            <ArrowLeft className="h-4 w-4" />
+            Back to Applications
+          </Link>
 
-        {/* =================================================
-            HEADER
-        ================================================== */}
+          <button
+            type="button"
+            onClick={refreshDetails}
+            className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-semibold text-slate-600 transition hover:border-brand-green hover:text-brand-green"
+          >
+            <RefreshCw className="h-4 w-4" />
+            Refresh Details
+          </button>
+        </div>
+
+        {/* HEADER */}
 
         <div className="mt-6 rounded-3xl bg-brand-green p-6 text-white shadow-soft">
           <div className="flex flex-col gap-6 lg:flex-row lg:items-center lg:justify-between">
@@ -1154,45 +1242,65 @@ export default function ApplicationDetailsPage() {
               </p>
             </div>
 
-            <div>
-              {applicationApproved ? (
-                <span className="inline-flex items-center gap-2 rounded-full bg-white px-4 py-2 text-sm font-bold text-green-700">
+            <div className="flex flex-col gap-3 sm:flex-row">
+              <span
+                className={`inline-flex items-center justify-center gap-2 rounded-full px-4 py-2 text-sm font-bold ${
+                  applicationApproved
+                    ? 'bg-white text-green-700'
+                    : applicationRejected
+                      ? 'bg-white text-red-700'
+                      : 'bg-brand-gold text-brand-dark'
+                }`}
+              >
+                {applicationApproved ? (
                   <CheckCircle2 className="h-4 w-4" />
-                  Approved
-                </span>
-              ) : application.application_status === 'Rejected' ? (
-                <span className="inline-flex items-center gap-2 rounded-full bg-white px-4 py-2 text-sm font-bold text-red-700">
+                ) : applicationRejected ? (
                   <XCircle className="h-4 w-4" />
-                  Rejected
-                </span>
-              ) : (
-                <span className="inline-flex items-center gap-2 rounded-full bg-brand-gold px-4 py-2 text-sm font-bold text-brand-dark">
-                  Pending Review
-                </span>
-              )}
+                ) : (
+                  <Clock className="h-4 w-4" />
+                )}
+
+                {applicationStatusLabel(
+                  application.application_status
+                )}
+              </span>
+
+              <span
+                className={`inline-flex items-center justify-center gap-2 rounded-full px-4 py-2 text-sm font-bold ${
+                  paymentPaid
+                    ? 'bg-white text-green-700'
+                    : paymentRejected
+                      ? 'bg-white text-red-700'
+                      : 'bg-white/15 text-white'
+                }`}
+              >
+                <CreditCard className="h-4 w-4" />
+
+                {paymentStatusLabel(
+                  application.payment_status
+                )}
+              </span>
             </div>
           </div>
         </div>
 
-        {/* =================================================
-            MESSAGES
-        ================================================== */}
+        {/* MESSAGES */}
 
         {error && (
-          <div className="mt-6 rounded-2xl border border-red-200 bg-red-50 p-4 text-sm font-medium text-red-700">
-            {error}
+          <div className="mt-6 flex items-start gap-3 rounded-2xl border border-red-200 bg-red-50 p-4 text-sm font-medium text-red-700">
+            <AlertCircle className="mt-0.5 h-5 w-5 shrink-0" />
+            <p>{error}</p>
           </div>
         )}
 
         {success && (
-          <div className="mt-6 rounded-2xl border border-green-200 bg-green-50 p-4 text-sm font-medium text-green-700">
-            {success}
+          <div className="mt-6 flex items-start gap-3 rounded-2xl border border-green-200 bg-green-50 p-4 text-sm font-medium text-green-700">
+            <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0" />
+            <p>{success}</p>
           </div>
         )}
 
-        {/* =================================================
-            ADMISSION
-        ================================================== */}
+        {/* ADMISSION */}
 
         <div className="mt-6">
           <Section title="Admission">
@@ -1205,14 +1313,13 @@ export default function ApplicationDetailsPage() {
                         Official Admission Number
                       </p>
 
-                      <p className="mt-1 text-2xl font-bold text-brand-dark">
+                      <p className="mt-1 break-words text-2xl font-bold text-brand-dark">
                         {admission.admission_number}
                       </p>
 
                       <p className="mt-1 text-xs text-slate-500">
                         This admission number is stored permanently
-                        against this admission and must not change
-                        when the admission letter is downloaded.
+                        against this admission.
                       </p>
                     </div>
 
@@ -1225,7 +1332,7 @@ export default function ApplicationDetailsPage() {
                       ) : (
                         <span className="inline-flex items-center gap-2 rounded-full bg-white px-4 py-2 text-sm font-bold text-slate-600">
                           <XCircle className="h-4 w-4" />
-                          {admission.admission_status}
+                          {admission.admission_status || 'Inactive'}
                         </span>
                       )}
                     </div>
@@ -1266,26 +1373,22 @@ export default function ApplicationDetailsPage() {
                           Official Admission Letter
                         </h3>
 
-                        {applicationApproved && admissionActive ? (
+                        {canDownloadAdmissionLetter ? (
                           admissionLetterSaved ? (
                             <p className="mt-1 text-sm text-green-700">
                               Saved admission letter available.
-                              Downloading it returns the stored
-                              document without regenerating it.
                             </p>
                           ) : (
                             <p className="mt-1 text-sm text-slate-500">
-                              This application is approved. Generate
-                              the admission letter once and it will
-                              be permanently saved with the admission
-                              record.
+                              The admission letter will be generated
+                              and saved when downloaded.
                             </p>
                           )
                         ) : (
-                          <p className="mt-1 text-sm font-medium text-slate-500">
-                            The admission letter can only be downloaded
-                            after the application has been approved
-                            and the admission is active.
+                          <p className="mt-1 text-sm text-slate-500">
+                            The application must be approved, payment
+                            verified and admission active before the
+                            letter can be downloaded.
                           </p>
                         )}
                       </div>
@@ -1301,11 +1404,11 @@ export default function ApplicationDetailsPage() {
                       title={
                         !applicationApproved
                           ? 'Approve the application first'
-                          : !admissionActive
-                            ? 'Admission must be active'
-                            : admissionLetterSaved
-                              ? 'Download saved admission letter'
-                              : 'Generate and download admission letter'
+                          : !paymentPaid
+                            ? 'Verify the application fee first'
+                            : !admissionActive
+                              ? 'Admission must be active'
+                              : 'Download admission letter'
                       }
                       className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl bg-brand-green px-5 py-3 text-sm font-bold text-white transition hover:bg-brand-dark disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-500"
                     >
@@ -1326,28 +1429,44 @@ export default function ApplicationDetailsPage() {
                   {!applicationApproved && (
                     <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-3">
                       <p className="text-xs font-semibold text-amber-800">
-                        Admission letter unavailable
+                        Application approval required
                       </p>
 
                       <p className="mt-1 text-xs text-amber-700">
-                        The application must be approved before
-                        the admission letter can be downloaded.
+                        Approve the application before generating
+                        the admission letter.
                       </p>
                     </div>
                   )}
 
-                  {applicationApproved && !admissionActive && (
-                    <div className="mt-4 rounded-xl border border-red-200 bg-red-50 p-3">
-                      <p className="text-xs font-semibold text-red-800">
-                        Admission letter unavailable
+                  {applicationApproved && !paymentPaid && (
+                    <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-3">
+                      <p className="text-xs font-semibold text-amber-800">
+                        Payment verification required
                       </p>
 
-                      <p className="mt-1 text-xs text-red-700">
-                        The admission must be active before the
-                        admission letter can be downloaded.
+                      <p className="mt-1 text-xs text-amber-700">
+                        The application fee must be verified and
+                        marked as paid before the admission letter
+                        can be downloaded.
                       </p>
                     </div>
                   )}
+
+                  {applicationApproved &&
+                    paymentPaid &&
+                    !admissionActive && (
+                      <div className="mt-4 rounded-xl border border-red-200 bg-red-50 p-3">
+                        <p className="text-xs font-semibold text-red-800">
+                          Admission inactive
+                        </p>
+
+                        <p className="mt-1 text-xs text-red-700">
+                          The admission must be active before the
+                          admission letter can be downloaded.
+                        </p>
+                      </div>
+                    )}
                 </div>
 
                 <div className="mt-4 flex flex-col gap-3 sm:flex-row sm:flex-wrap">
@@ -1370,9 +1489,9 @@ export default function ApplicationDetailsPage() {
                   </p>
 
                   <p className="mt-1 text-sm text-slate-500">
-                    The application must be approved and the
-                    application fee must be paid before an
-                    admission can be created.
+                    The application must be approved and its
+                    application fee verified before an admission
+                    can be created.
                   </p>
                 </div>
 
@@ -1382,8 +1501,7 @@ export default function ApplicationDetailsPage() {
                     onClick={createAdmission}
                     disabled={
                       admissionLoading ||
-                      !applicationApproved ||
-                      !paymentPaid
+                      !canCreateAdmission
                     }
                     className="inline-flex items-center justify-center gap-2 rounded-xl bg-brand-green px-5 py-3 text-sm font-bold text-white transition hover:bg-brand-dark disabled:cursor-not-allowed disabled:opacity-50"
                   >
@@ -1415,362 +1533,162 @@ export default function ApplicationDetailsPage() {
           </Section>
         </div>
 
-        {/* =================================================
-            PERSONAL
-        ================================================== */}
+        {/* PERSONAL */}
 
         <div className="mt-6">
           <Section title="Personal Information">
             <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
-              <InfoRow
-                label="Full Name"
-                value={fullName(application)}
-              />
-
-              <InfoRow
-                label="Date of Birth"
-                value={formatDate(application.date_of_birth)}
-              />
-
-              <InfoRow
-                label="Gender"
-                value={application.gender}
-              />
-
-              <InfoRow
-                label="Nationality"
-                value={application.nationality}
-              />
-
-              <InfoRow
-                label="Country"
-                value={application.country}
-              />
-
-              <InfoRow
-                label="ID / Passport Number"
-                value={application.id_passport_number}
-              />
-
-              <InfoRow
-                label="Marital Status"
-                value={application.marital_status}
-              />
+              <InfoRow label="Full Name" value={fullName(application)} />
+              <InfoRow label="Date of Birth" value={formatDate(application.date_of_birth)} />
+              <InfoRow label="Gender" value={application.gender} />
+              <InfoRow label="Nationality" value={application.nationality} />
+              <InfoRow label="Country" value={application.country} />
+              <InfoRow label="ID / Passport Number" value={application.id_passport_number} />
+              <InfoRow label="Marital Status" value={application.marital_status} />
             </div>
           </Section>
         </div>
 
-        {/* =================================================
-            CONTACT
-        ================================================== */}
+        {/* CONTACT */}
 
         <div className="mt-6">
           <Section title="Contact Information">
             <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
               <div className="flex gap-3">
                 <Phone className="mt-0.5 h-5 w-5 shrink-0 text-brand-green" />
-
-                <InfoRow
-                  label="Mobile"
-                  value={application.mobile}
-                />
+                <InfoRow label="Mobile" value={application.mobile} />
               </div>
 
               <div className="flex gap-3">
                 <Mail className="mt-0.5 h-5 w-5 shrink-0 text-brand-green" />
-
-                <InfoRow
-                  label="Email"
-                  value={application.email}
-                />
+                <InfoRow label="Email" value={application.email} />
               </div>
 
               <div className="flex gap-3">
                 <MapPin className="mt-0.5 h-5 w-5 shrink-0 text-brand-green" />
-
-                <InfoRow
-                  label="County"
-                  value={application.county}
-                />
+                <InfoRow label="County" value={application.county} />
               </div>
 
-              <InfoRow
-                label="Town"
-                value={application.town}
-              />
-
-              <InfoRow
-                label="Postal Address"
-                value={application.postal_address}
-              />
-
-              <InfoRow
-                label="Postal Code"
-                value={application.postal_code}
-              />
+              <InfoRow label="Town" value={application.town} />
+              <InfoRow label="Postal Address" value={application.postal_address} />
+              <InfoRow label="Postal Code" value={application.postal_code} />
             </div>
           </Section>
         </div>
 
-        {/* =================================================
-            ACADEMIC
-        ================================================== */}
+        {/* ACADEMIC */}
 
         <div className="mt-6">
           <Section title="Academic Information">
             <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
-              <InfoRow
-                label="KCSE Index"
-                value={application.kcse_index}
-              />
-
-              <InfoRow
-                label="KCSE Year"
-                value={application.kcse_year}
-              />
-
-              <InfoRow
-                label="KCSE Mean Grade"
-                value={application.kcse_mean_grade}
-              />
-
-              <InfoRow
-                label="English"
-                value={application.english_grade}
-              />
-
-              <InfoRow
-                label="Kiswahili"
-                value={application.kiswahili_grade}
-              />
-
-              <InfoRow
-                label="Biology"
-                value={application.biology_grade}
-              />
-
-              <InfoRow
-                label="Chemistry"
-                value={application.chemistry_grade}
-              />
-
-              <InfoRow
-                label="Physics"
-                value={application.physics_grade}
-              />
-
-              <InfoRow
-                label="Mathematics"
-                value={application.mathematics_grade}
-              />
-
-              <InfoRow
-                label="Previous Institution"
-                value={application.previous_institution}
-              />
-
-              <InfoRow
-                label="Highest Qualification"
-                value={application.highest_qualification}
-              />
+              <InfoRow label="KCSE Index" value={application.kcse_index} />
+              <InfoRow label="KCSE Year" value={application.kcse_year} />
+              <InfoRow label="KCSE Mean Grade" value={application.kcse_mean_grade} />
+              <InfoRow label="English" value={application.english_grade} />
+              <InfoRow label="Kiswahili" value={application.kiswahili_grade} />
+              <InfoRow label="Biology" value={application.biology_grade} />
+              <InfoRow label="Chemistry" value={application.chemistry_grade} />
+              <InfoRow label="Physics" value={application.physics_grade} />
+              <InfoRow label="Mathematics" value={application.mathematics_grade} />
+              <InfoRow label="Previous Institution" value={application.previous_institution} />
+              <InfoRow label="Highest Qualification" value={application.highest_qualification} />
             </div>
           </Section>
         </div>
 
-        {/* =================================================
-            COURSE
-        ================================================== */}
+        {/* COURSE */}
 
         <div className="mt-6">
           <Section title="Course & Intake">
             <div className="grid gap-6 sm:grid-cols-2">
-              <InfoRow
-                label="Selected Course"
-                value={application.course}
-              />
-
-              <InfoRow
-                label="Intake"
-                value={application.intake}
-              />
+              <InfoRow label="Selected Course" value={application.course} />
+              <InfoRow label="Intake" value={application.intake} />
             </div>
           </Section>
         </div>
 
-        {/* =================================================
-            SPONSOR
-        ================================================== */}
+        {/* SPONSOR */}
 
         <div className="mt-6">
           <Section title="Sponsor Information">
             <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
-              <InfoRow
-                label="Sponsor Type"
-                value={application.sponsor_type}
-              />
-
-              <InfoRow
-                label="Sponsor Name"
-                value={application.sponsor_name}
-              />
-
-              <InfoRow
-                label="Relationship"
-                value={application.sponsor_relationship}
-              />
-
-              <InfoRow
-                label="Mobile"
-                value={application.sponsor_mobile}
-              />
-
-              <InfoRow
-                label="Email"
-                value={application.sponsor_email}
-              />
+              <InfoRow label="Sponsor Type" value={application.sponsor_type} />
+              <InfoRow label="Sponsor Name" value={application.sponsor_name} />
+              <InfoRow label="Relationship" value={application.sponsor_relationship} />
+              <InfoRow label="Mobile" value={application.sponsor_mobile} />
+              <InfoRow label="Email" value={application.sponsor_email} />
             </div>
           </Section>
         </div>
 
-        {/* =================================================
-            GUARDIAN
-        ================================================== */}
+        {/* GUARDIAN */}
 
         <div className="mt-6">
           <Section title="Parent / Guardian Information">
             <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
-              <InfoRow
-                label="Name"
-                value={application.guardian_name}
-              />
-
-              <InfoRow
-                label="Relationship"
-                value={application.guardian_relationship}
-              />
-
-              <InfoRow
-                label="Mobile"
-                value={application.guardian_mobile}
-              />
-
-              <InfoRow
-                label="Email"
-                value={application.guardian_email}
-              />
+              <InfoRow label="Name" value={application.guardian_name} />
+              <InfoRow label="Relationship" value={application.guardian_relationship} />
+              <InfoRow label="Mobile" value={application.guardian_mobile} />
+              <InfoRow label="Email" value={application.guardian_email} />
             </div>
           </Section>
         </div>
 
-        {/* =================================================
-            REQUIRED / EXISTING DOCUMENTS
-        ================================================== */}
+        {/* REQUIRED DOCUMENTS */}
 
         <div className="mt-6">
           <Section title="Required Application Documents">
             <p className="mb-5 text-sm text-slate-500">
-              These are the main documents submitted with
-              the application.
+              These are the main documents submitted with the application.
             </p>
 
             <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-              <DocumentCard
-                title="National ID / Passport"
-                document={application.id_document}
-              />
-
-              <DocumentCard
-                title="KCSE Certificate / Result Slip"
-                document={application.kcse_certificate}
-              />
-
-              <DocumentCard
-                title="Passport Photo"
-                document={application.passport_photo}
-              />
-
-              <DocumentCard
-                title="Previous Qualification Certificate"
-                document={
-                  application.previous_qualification_certificate
-                }
-              />
-
-              <DocumentCard
-                title="Academic Transcripts"
-                document={application.academic_transcripts}
-              />
+              <DocumentCard title="National ID / Passport" document={application.id_document} />
+              <DocumentCard title="KCSE Certificate / Result Slip" document={application.kcse_certificate} />
+              <DocumentCard title="Passport Photo" document={application.passport_photo} />
+              <DocumentCard title="Previous Qualification Certificate" document={application.previous_qualification_certificate} />
+              <DocumentCard title="Academic Transcripts" document={application.academic_transcripts} />
             </div>
           </Section>
         </div>
 
-        {/* =================================================
-            OPTIONAL SUPPORTING DOCUMENTS
-        ================================================== */}
+        {/* ADDITIONAL DOCUMENTS */}
 
         <div className="mt-6">
           <Section title="Additional Supporting Documents">
             <div className="mb-5 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
               <p className="text-sm text-slate-500">
-                These documents are optional. Applicants may
-                provide any additional documents relevant to
-                their application.
+                Optional documents submitted by the applicant.
               </p>
 
               <span className="inline-flex w-fit items-center rounded-full bg-slate-100 px-3 py-1 text-xs font-semibold text-slate-600">
                 {additionalDocumentCount}{' '}
-                {additionalDocumentCount === 1
-                  ? 'document'
-                  : 'documents'}{' '}
-                uploaded
+                {additionalDocumentCount === 1 ? 'document' : 'documents'} uploaded
               </span>
             </div>
 
             <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-              <DocumentCard
-                title="Birth Certificate"
-                document={
-                  supportingDocuments.birthCertificate
-                }
-              />
-
-              <DocumentCard
-                title="Leaving Certificate"
-                document={
-                  supportingDocuments.leavingCertificate
-                }
-              />
-
-              <DocumentCard
-                title="School Testimonials"
-                document={
-                  supportingDocuments.schoolTestimonials
-                }
-              />
+              <DocumentCard title="Birth Certificate" document={supportingDocuments.birthCertificate} />
+              <DocumentCard title="Leaving Certificate" document={supportingDocuments.leavingCertificate} />
+              <DocumentCard title="School Testimonials" document={supportingDocuments.schoolTestimonials} />
 
               <MultipleDocumentCards
                 title="Additional Academic Certificate"
-                documents={
-                  supportingDocuments.additionalAcademicCertificates
-                }
+                documents={supportingDocuments.additionalAcademicCertificates}
               />
 
               <MultipleDocumentCards
                 title="Other Supporting Document"
-                documents={
-                  supportingDocuments.otherSupportingDocuments
-                }
+                documents={supportingDocuments.otherSupportingDocuments}
               />
             </div>
           </Section>
         </div>
 
-        {/* =================================================
-            PAYMENT
-        ================================================== */}
+        {/* PAYMENT */}
 
         <div className="mt-6">
-          <Section title="Application Fee">
+          <Section title="Application Fee & Payment Verification">
             <div className="grid gap-6 sm:grid-cols-3">
               <InfoRow
                 label="Application Fee"
@@ -1779,24 +1697,66 @@ export default function ApplicationDetailsPage() {
 
               <InfoRow
                 label="Payment Status"
-                value={application.payment_status}
+                value={paymentStatusLabel(application.payment_status)}
               />
 
               <InfoRow
                 label="Declaration Accepted"
-                value={
-                  application.declaration
-                    ? 'Yes'
-                    : 'No'
-                }
+                value={application.declaration ? 'Yes' : 'No'}
               />
+            </div>
+
+            <div className="mt-6 rounded-2xl border border-slate-200 bg-slate-50 p-5">
+              <div className="flex items-start gap-3">
+                {paymentPaid ? (
+                  <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-green-600" />
+                ) : paymentAwaitingApproval ? (
+                  <Clock className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" />
+                ) : paymentRejected ? (
+                  <XCircle className="mt-0.5 h-5 w-5 shrink-0 text-red-600" />
+                ) : (
+                  <CreditCard className="mt-0.5 h-5 w-5 shrink-0 text-slate-500" />
+                )}
+
+                <div className="min-w-0">
+                  <h3 className="font-bold text-brand-dark">
+                    {paymentPaid
+                      ? 'Payment Verified'
+                      : paymentAwaitingApproval
+                        ? 'Payment Awaiting Verification'
+                        : paymentRejected
+                          ? 'Payment Rejected'
+                          : 'Payment Not Yet Confirmed'}
+                  </h3>
+
+                  <p className="mt-1 text-sm text-slate-600">
+                    {paymentPaid
+                      ? 'The application fee has been verified and marked as paid. The application is eligible for admission processing, subject to application approval.'
+                      : paymentAwaitingApproval
+                        ? 'The applicant has submitted payment details. An administrator must verify the transaction before the payment can be marked as paid.'
+                        : paymentRejected
+                          ? 'The submitted payment was rejected. The applicant may need to submit corrected payment details.'
+                          : 'The application fee has not yet been confirmed. A submitted transaction code alone does not constitute proof of payment.'}
+                  </p>
+                </div>
+              </div>
+
+              {!paymentPaid && (
+                <div className="mt-4">
+                  <Link
+                    href="/admin/dashboard/payments"
+                    className="inline-flex items-center justify-center gap-2 rounded-xl border border-brand-green bg-white px-4 py-2.5 text-sm font-bold text-brand-green transition hover:bg-brand-green hover:text-white"
+                  >
+                    <CreditCard className="h-4 w-4" />
+                    Open Payment Verification
+                  </Link>
+                </div>
+              )}
             </div>
           </Section>
         </div>
 
-        {/* =================================================
-            APPLICATION DECISION
-        ================================================== */}
+        {/* APPLICATION DECISION */}
 
         <div className="mt-6 rounded-3xl border border-slate-200 bg-white p-6 shadow-soft">
           <div className="flex items-center gap-3">
@@ -1808,18 +1768,27 @@ export default function ApplicationDetailsPage() {
               </h2>
 
               <p className="mt-1 text-sm text-slate-500">
-                Review the application before making an
-                admission decision.
+                Review the application before making an admission decision.
+                Payment verification is handled separately.
               </p>
             </div>
           </div>
+
+          {applicationRejected && (
+            <div className="mt-5 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700">
+              This application is currently rejected. If your
+              administrative policy allows reconsideration, update it
+              through an authorized application-management workflow.
+            </div>
+          )}
 
           <div className="mt-6 flex flex-col gap-3 sm:flex-row">
             <button
               type="button"
               disabled={
                 actionLoading ||
-                applicationApproved
+                applicationApproved ||
+                applicationRejected
               }
               onClick={() => updateStatus('Approved')}
               className="inline-flex items-center justify-center gap-2 rounded-xl bg-brand-green px-5 py-3 text-sm font-bold text-white transition hover:bg-brand-dark disabled:cursor-not-allowed disabled:opacity-50"
@@ -1837,7 +1806,8 @@ export default function ApplicationDetailsPage() {
               type="button"
               disabled={
                 actionLoading ||
-                application.application_status === 'Rejected'
+                applicationApproved ||
+                applicationRejected
               }
               onClick={() => updateStatus('Rejected')}
               className="inline-flex items-center justify-center gap-2 rounded-xl border border-red-200 bg-red-50 px-5 py-3 text-sm font-bold text-red-700 transition hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-50"

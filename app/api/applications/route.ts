@@ -1,19 +1,11 @@
-
 import { NextResponse } from 'next/server';
 import crypto from 'crypto';
 import pool from '@/lib/db';
-import { linkParentsToApplication } from '@/lib/parent-student-linking';
 import { supabaseAdmin } from '@/lib/supabase-server';
 
 /* =========================================================
    CONFIGURATION
 ========================================================= */
-
-export const runtime = 'nodejs';
-export const dynamic = 'force-dynamic';
-export const revalidate = 0;
-
-const STORAGE_BUCKET = 'application-documents';
 
 const ALLOWED_FILE_TYPES = [
   'application/pdf',
@@ -23,7 +15,6 @@ const ALLOWED_FILE_TYPES = [
 
 const MAX_FILE_SIZE = 5 * 1024 * 1024;
 
-const APPLICATION_FEE = 1500;
 
 const ALLOWED_COURSES = [
   'Diploma in Mortuary Science Level 6 (Technologist)',
@@ -44,36 +35,12 @@ const ALLOWED_COURSES = [
   'Certificate in Health Service Support Level 5',
 ];
 
+
 const ALLOWED_INTAKES = [
   'January 2027 Intake',
   'March 2027 Intake',
   'May 2027 Intake',
 ];
-
-/* =========================================================
-   TYPES
-========================================================= */
-
-type UploadedDocument = {
-  name: string;
-  url: string;
-  mimeType: string;
-  size: number;
-};
-
-type SupportingDocuments = {
-  birthCertificate: UploadedDocument | null;
-  leavingCertificate: UploadedDocument | null;
-  schoolTestimonials: UploadedDocument | null;
-  additionalAcademicCertificates: UploadedDocument[];
-  otherSupportingDocuments: UploadedDocument[];
-};
-
-type UploadedFileResult = {
-  url: string;
-  storagePath: string;
-  document: UploadedDocument;
-};
 
 /* =========================================================
    HELPERS
@@ -101,8 +68,7 @@ function generateApplicationNumber(): string {
 function getSafeFileName(fileName: string): string {
   return fileName
     .replace(/[^a-zA-Z0-9._-]/g, '_')
-    .replace(/_+/g, '_')
-    .replace(/^_+|_+$/g, '');
+    .replace(/_+/g, '_');
 }
 
 function getExtensionFromMime(mimeType: string): string {
@@ -121,112 +87,121 @@ function getExtensionFromMime(mimeType: string): string {
   }
 }
 
-function isFile(value: FormDataEntryValue | null): value is File {
-  return (
-    typeof File !== 'undefined' &&
-    value instanceof File
-  );
-}
-
 /* =========================================================
    SUPABASE FILE UPLOAD
-
-   Existing database fields continue storing URLs in the
-   same format:
-
-   /uploads/applications/filename.pdf
-
-   Optional supporting documents use the same format.
 ========================================================= */
 
 async function saveUploadedFile(
   value: FormDataEntryValue | null,
   applicationNumber: string,
-  documentName: string,
-  uploadedStoragePaths: string[],
-  required = false
-): Promise<UploadedFileResult | null> {
-  if (!isFile(value)) {
-    if (required) {
-      throw new Error(
-        `${documentName} is required. Please upload the document.`
-      );
-    }
-
-    if (typeof value === 'string' && value.trim()) {
-      throw new Error(
-        `${documentName} must be uploaded as a file.`
-      );
-    }
-
+  documentName: string
+): Promise<string | null> {
+  if (!(value instanceof File)) {
     return null;
   }
 
-  // Ignore empty optional file inputs.
   if (value.size === 0) {
-    if (required) {
-      throw new Error(
-        `${documentName} is required. Please upload the document.`
-      );
-    }
-
     return null;
   }
 
-  // Validate file type.
+  /* =======================================================
+     FILE TYPE VALIDATION
+  ======================================================= */
+
   if (!ALLOWED_FILE_TYPES.includes(value.type)) {
     throw new Error(
       `${documentName} must be a PDF, JPG or PNG file.`
     );
   }
 
-  // Validate file size.
+  /* =======================================================
+     FILE SIZE VALIDATION
+  ======================================================= */
+
   if (value.size > MAX_FILE_SIZE) {
     throw new Error(
       `${documentName} exceeds the maximum file size of 5 MB.`
     );
   }
 
-  const extension = getExtensionFromMime(value.type);
+  /* =======================================================
+     FILE EXTENSION
+  ======================================================= */
+
+  const originalExtension =
+  getExtensionFromMime(value.type);
+
+const extension =
+  originalExtension ||
+  `.${getSafeFileName(value.name)
+    .split('.')
+    .pop() || 'bin'}`;
+
+const normalizedExtension =
+  extension.startsWith('.')
+    ? extension
+    : `.${extension}`;
+  /* =======================================================
+     SAFE APPLICATION NUMBER
+  ======================================================= */
 
   const safeApplicationNumber =
     getSafeFileName(applicationNumber);
 
-  const safeDocumentName =
-    getSafeFileName(documentName);
-
-  const originalName =
-    getSafeFileName(value.name.replace(/\.[^/.]+$/, ''));
-
-  const uniquePart = crypto
-    .randomBytes(6)
-    .toString('hex');
+  /* =======================================================
+     FILE NAME
+  ======================================================= */
 
   const fileName =
-    `${safeApplicationNumber}_${safeDocumentName}_${Date.now()}_${uniquePart}_${originalName}${extension}`;
+    `${safeApplicationNumber}_${documentName}_${Date.now()}${normalizedExtension}`;
+
+  /* =======================================================
+     SUPABASE STORAGE PATH
+     
+     IMPORTANT:
+     
+     The actual file is stored at:
+     
+     application-documents/
+       applications/
+         filename.pdf
+  ======================================================= */
 
   const storagePath =
     `applications/${fileName}`;
 
+  /* =======================================================
+     READ FILE
+  ======================================================= */
+
   const buffer = Buffer.from(
     await value.arrayBuffer()
   );
+
+  /* =======================================================
+     UPLOAD TO SUPABASE
+  ======================================================= */
 
   console.log(
     `Uploading ${documentName} to Supabase:`,
     storagePath
   );
 
-  const { error } = await supabaseAdmin.storage
-    .from(STORAGE_BUCKET)
-    .upload(
-      storagePath,
-      buffer,
-      {
-        contentType: value.type,
-        upsert: false,
-      }
-    );
+  const { error } =
+    await supabaseAdmin.storage
+      .from('application-documents')
+      .upload(
+        storagePath,
+        buffer,
+        {
+          contentType: value.type,
+          upsert: false,
+        }
+      );
+
+  /* =======================================================
+     HANDLE SUPABASE ERROR
+  ======================================================= */
 
   if (error) {
     console.error(
@@ -239,130 +214,25 @@ async function saveUploadedFile(
     );
   }
 
-  // Track successful uploads for cleanup if the
-  // database transaction subsequently fails.
-  uploadedStoragePaths.push(storagePath);
-
-  const url = `/uploads/applications/${fileName}`;
-
   console.log(
     `${documentName} uploaded successfully:`,
     storagePath
   );
 
-  return {
-    url,
-    storagePath,
-    document: {
-      name: value.name,
-      url,
-      mimeType: value.type,
-      size: value.size,
-    },
-  };
-}
+  /* =======================================================
+     IMPORTANT
+     
+     We intentionally return the OLD URL structure.
+     
+     Neon will continue storing:
+     
+     /uploads/applications/filename.pdf
+     
+     The retrieval route will later map this URL
+     to the Supabase Storage file.
+  ======================================================= */
 
-/* =========================================================
-   OPTIONAL SINGLE DOCUMENT UPLOAD
-========================================================= */
-
-async function uploadOptionalDocument(
-  formData: FormData,
-  fieldName: string,
-  documentName: string,
-  applicationNumber: string,
-  uploadedStoragePaths: string[]
-): Promise<UploadedDocument | null> {
-  const uploaded = await saveUploadedFile(
-    formData.get(fieldName),
-    applicationNumber,
-    documentName,
-    uploadedStoragePaths,
-    false
-  );
-
-  return uploaded?.document ?? null;
-}
-
-/* =========================================================
-   OPTIONAL MULTIPLE DOCUMENT UPLOAD
-========================================================= */
-
-async function uploadMultipleDocuments(
-  formData: FormData,
-  fieldName: string,
-  documentName: string,
-  applicationNumber: string,
-  uploadedStoragePaths: string[]
-): Promise<UploadedDocument[]> {
-  const entries = formData.getAll(fieldName);
-
-  const uploadedDocuments: UploadedDocument[] = [];
-
-  for (let index = 0; index < entries.length; index++) {
-    const entry = entries[index];
-
-    // Ignore empty browser file inputs.
-    if (
-      isFile(entry) &&
-      entry.size === 0
-    ) {
-      continue;
-    }
-
-    const uploaded = await saveUploadedFile(
-      entry,
-      applicationNumber,
-      `${documentName}_${index + 1}`,
-      uploadedStoragePaths,
-      false
-    );
-
-    if (uploaded) {
-      uploadedDocuments.push(uploaded.document);
-    }
-  }
-
-  return uploadedDocuments;
-}
-
-/* =========================================================
-   CLEANUP UPLOADED FILES
-
-   If an upload succeeds but the database transaction
-   fails, remove the uploaded files to avoid orphaned
-   documents in Supabase.
-========================================================= */
-
-async function cleanupUploadedFiles(
-  storagePaths: string[]
-): Promise<void> {
-  if (storagePaths.length === 0) {
-    return;
-  }
-
-  try {
-    const { error } = await supabaseAdmin.storage
-      .from(STORAGE_BUCKET)
-      .remove(storagePaths);
-
-    if (error) {
-      console.error(
-        'SUPABASE UPLOAD CLEANUP ERROR:',
-        error
-      );
-    } else {
-      console.log(
-        'Cleaned up uploaded application documents:',
-        storagePaths.length
-      );
-    }
-  } catch (error) {
-    console.error(
-      'UNEXPECTED DOCUMENT CLEANUP ERROR:',
-      error
-    );
-  }
+  return `/uploads/applications/${fileName}`;
 }
 
 /* =========================================================
@@ -370,10 +240,6 @@ async function cleanupUploadedFiles(
 ========================================================= */
 
 export async function POST(request: Request) {
-  // Keep track of uploads so they can be removed if
-  // application creation fails.
-  const uploadedStoragePaths: string[] = [];
-
   try {
     /* =====================================================
        READ FORM DATA
@@ -382,17 +248,36 @@ export async function POST(request: Request) {
     const formData = await request.formData();
 
     /* =====================================================
-       PERSONAL INFORMATION
+       PERSONAL
     ===================================================== */
 
-    const surname = clean(formData.get('surname'));
-    const middleName = clean(formData.get('middleName'));
-    const firstName = clean(formData.get('firstName'));
+    const surname = clean(
+      formData.get('surname')
+    );
 
-    const dateOfBirth = clean(formData.get('dateOfBirth'));
-    const gender = clean(formData.get('gender'));
-    const nationality = clean(formData.get('nationality'));
-    const country = clean(formData.get('country'));
+    const middleName = clean(
+      formData.get('middleName')
+    );
+
+    const firstName = clean(
+      formData.get('firstName')
+    );
+
+    const dateOfBirth = clean(
+      formData.get('dateOfBirth')
+    );
+
+    const gender = clean(
+      formData.get('gender')
+    );
+
+    const nationality = clean(
+      formData.get('nationality')
+    );
+
+    const country = clean(
+      formData.get('country')
+    );
 
     const idPassportNumber = clean(
       formData.get('idPassportNumber')
@@ -403,7 +288,7 @@ export async function POST(request: Request) {
     );
 
     /* =====================================================
-       CONTACT INFORMATION
+       CONTACT
     ===================================================== */
 
     const postalAddress = clean(
@@ -414,18 +299,33 @@ export async function POST(request: Request) {
       formData.get('postalCode')
     );
 
-    const town = clean(formData.get('town'));
-    const county = clean(formData.get('county'));
+    const town = clean(
+      formData.get('town')
+    );
 
-    const mobile = clean(formData.get('mobile'));
-    const email = clean(formData.get('email'));
+    const county = clean(
+      formData.get('county')
+    );
+
+    const mobile = clean(
+      formData.get('mobile')
+    );
+
+    const email = clean(
+      formData.get('email')
+    );
 
     /* =====================================================
-       ACADEMIC INFORMATION
+       ACADEMIC
     ===================================================== */
 
-    const kcseIndex = clean(formData.get('kcseIndex'));
-    const kcseYear = clean(formData.get('kcseYear'));
+    const kcseIndex = clean(
+      formData.get('kcseIndex')
+    );
+
+    const kcseYear = clean(
+      formData.get('kcseYear')
+    );
 
     const kcseMeanGrade = clean(
       formData.get('kcseMeanGrade')
@@ -464,14 +364,19 @@ export async function POST(request: Request) {
     );
 
     /* =====================================================
-       COURSE INFORMATION
+       COURSE
     ===================================================== */
 
-    const course = clean(formData.get('course'));
-    const intake = clean(formData.get('intake'));
+    const course = clean(
+      formData.get('course')
+    );
+
+    const intake = clean(
+      formData.get('intake')
+    );
 
     /* =====================================================
-       SPONSOR INFORMATION
+       SPONSOR
     ===================================================== */
 
     const sponsorType = clean(
@@ -495,7 +400,7 @@ export async function POST(request: Request) {
     );
 
     /* =====================================================
-       GUARDIAN INFORMATION
+       GUARDIAN
     ===================================================== */
 
     const guardianName = clean(
@@ -522,7 +427,39 @@ export async function POST(request: Request) {
       clean(formData.get('declaration')) === 'true';
 
     /* =====================================================
-       PERSONAL INFORMATION VALIDATION
+       M-PESA PAYMENT DETAILS (REQUIRED BEFORE INSERT)
+    ===================================================== */
+
+    const mpesaCode = clean(
+      formData.get('mpesaCode') || formData.get('manual_mpesa_code')
+    ).toUpperCase().replace(/\s+/g, '');
+
+    const rawMpesaPhone = clean(
+      formData.get('mpesaPhone') || formData.get('manual_mpesa_phone')
+    ).replace(/\s+/g, '');
+
+    const mpesaPhone = rawMpesaPhone.startsWith('+')
+      ? rawMpesaPhone.slice(1)
+      : rawMpesaPhone.startsWith('0')
+        ? `254${rawMpesaPhone.slice(1)}`
+        : rawMpesaPhone;
+
+    if (!/^[A-Z0-9]{8,20}$/.test(mpesaCode)) {
+      return NextResponse.json(
+        { success: false, message: 'A valid M-Pesa transaction code is required before submitting the application.' },
+        { status: 400 }
+      );
+    }
+
+    if (!/^254[17]\d{8}$/.test(mpesaPhone)) {
+      return NextResponse.json(
+        { success: false, message: 'A valid Kenyan M-Pesa phone number is required.' },
+        { status: 400 }
+      );
+    }
+
+    /* =====================================================
+       VALIDATION
     ===================================================== */
 
     if (
@@ -542,11 +479,11 @@ export async function POST(request: Request) {
       );
     }
 
-    /* =====================================================
-       CONTACT VALIDATION
-    ===================================================== */
-
-    if (!mobile || !email || !county) {
+    if (
+      !mobile ||
+      !email ||
+      !county
+    ) {
       return NextResponse.json(
         {
           success: false,
@@ -556,10 +493,6 @@ export async function POST(request: Request) {
         { status: 400 }
       );
     }
-
-    /* =====================================================
-       ACADEMIC VALIDATION
-    ===================================================== */
 
     if (
       !kcseIndex ||
@@ -639,7 +572,10 @@ export async function POST(request: Request) {
        GUARDIAN VALIDATION
     ===================================================== */
 
-    if (!guardianName || !guardianMobile) {
+    if (
+      !guardianName ||
+      !guardianMobile
+    ) {
       return NextResponse.json(
         {
           success: false,
@@ -712,6 +648,24 @@ export async function POST(request: Request) {
     }
 
     /* =====================================================
+       PREVENT REUSE OF AN M-PESA TRANSACTION CODE
+    ===================================================== */
+
+    const duplicatePayment = await pool.query(
+      `SELECT id FROM applications
+       WHERE UPPER(REGEXP_REPLACE(TRIM(COALESCE(manual_mpesa_code, '')), '\\s+', '', 'g')) = $1
+       LIMIT 1`,
+      [mpesaCode]
+    );
+
+    if (duplicatePayment.rowCount) {
+      return NextResponse.json(
+        { success: false, message: 'This M-Pesa transaction code has already been submitted. Please check the code or contact SMTC.' },
+        { status: 409 }
+      );
+    }
+
+    /* =====================================================
        APPLICATION NUMBER
     ===================================================== */
 
@@ -719,112 +673,34 @@ export async function POST(request: Request) {
       generateApplicationNumber();
 
     /* =====================================================
-       REQUIRED DOCUMENT UPLOADS
-
-       These three documents remain mandatory.
+       DOCUMENT UPLOADS
+       
+       These now go to Supabase Storage.
     ===================================================== */
 
-    const idUpload = await saveUploadedFile(
-      formData.get('idDocument'),
-      applicationNumber,
-      'ID',
-      uploadedStoragePaths,
-      true
-    );
-
-    const kcseUpload = await saveUploadedFile(
-      formData.get('kcseCertificate'),
-      applicationNumber,
-      'KCSE',
-      uploadedStoragePaths,
-      true
-    );
-
-    const passportUpload = await saveUploadedFile(
-      formData.get('passportPhoto'),
-      applicationNumber,
-      'PHOTO',
-      uploadedStoragePaths,
-      true
-    );
-
-    const idDocument = idUpload!.url;
-    const kcseCertificate = kcseUpload!.url;
-    const passportPhoto = passportUpload!.url;
-
-    /* =====================================================
-       OPTIONAL SINGLE DOCUMENT UPLOADS
-    ===================================================== */
-
-    const birthCertificate =
-      await uploadOptionalDocument(
-        formData,
-        'birthCertificate',
-        'BIRTH_CERTIFICATE',
+    const idDocument =
+      await saveUploadedFile(
+        formData.get('idDocument'),
         applicationNumber,
-        uploadedStoragePaths
+        'ID'
       );
 
-    const leavingCertificate =
-      await uploadOptionalDocument(
-        formData,
-        'leavingCertificate',
-        'LEAVING_CERTIFICATE',
+    const kcseCertificate =
+      await saveUploadedFile(
+        formData.get('kcseCertificate'),
         applicationNumber,
-        uploadedStoragePaths
+        'KCSE'
       );
 
-    const schoolTestimonials =
-      await uploadOptionalDocument(
-        formData,
-        'schoolTestimonials',
-        'SCHOOL_TESTIMONIALS',
+    const passportPhoto =
+      await saveUploadedFile(
+        formData.get('passportPhoto'),
         applicationNumber,
-        uploadedStoragePaths
+        'PHOTO'
       );
 
     /* =====================================================
-       OPTIONAL MULTIPLE DOCUMENT UPLOADS
-    ===================================================== */
-
-    const additionalAcademicCertificates =
-      await uploadMultipleDocuments(
-        formData,
-        'additionalAcademicCertificates',
-        'ADDITIONAL_ACADEMIC_CERTIFICATE',
-        applicationNumber,
-        uploadedStoragePaths
-      );
-
-    const otherSupportingDocuments =
-      await uploadMultipleDocuments(
-        formData,
-        'otherSupportingDocuments',
-        'OTHER_SUPPORTING_DOCUMENT',
-        applicationNumber,
-        uploadedStoragePaths
-      );
-
-    /* =====================================================
-       SUPPORTING DOCUMENTS JSONB
-
-       Only uploaded optional documents are stored.
-       Empty categories are represented by null or [].
-    ===================================================== */
-
-    const supportingDocuments: SupportingDocuments = {
-      birthCertificate,
-      leavingCertificate,
-      schoolTestimonials,
-      additionalAcademicCertificates,
-      otherSupportingDocuments,
-    };
-
-    /* =====================================================
-       APPLICATION INSERT QUERY
-
-       supporting_documents is the new JSONB column.
-       All existing application columns are preserved.
+       DATABASE INSERT
     ===================================================== */
 
     const query = `
@@ -877,10 +753,12 @@ export async function POST(request: Request) {
         id_document,
         kcse_certificate,
         passport_photo,
-        supporting_documents,
 
         declaration,
         application_fee,
+        manual_mpesa_code,
+        manual_mpesa_phone,
+        manual_payment_submitted_at,
         payment_status,
         application_status
       )
@@ -900,9 +778,9 @@ export async function POST(request: Request) {
 
         $35, $36, $37, $38,
 
-        $39, $40, $41, $42,
+        $39, $40, $41,
 
-        $43, $44, $45, $46
+        $42, $43, $44, $45, $46, $47, $48
       )
 
       RETURNING
@@ -916,12 +794,9 @@ export async function POST(request: Request) {
         created_at
     `;
 
-    /* =====================================================
-       QUERY VALUES
-    ===================================================== */
-
     const values = [
-      // PERSONAL
+      /* PERSONAL */
+
       applicationNumber,
       surname,
       middleName,
@@ -933,7 +808,8 @@ export async function POST(request: Request) {
       idPassportNumber,
       maritalStatus,
 
-      // CONTACT
+      /* CONTACT */
+
       postalAddress,
       postalCode,
       town,
@@ -941,7 +817,8 @@ export async function POST(request: Request) {
       mobile,
       email,
 
-      // ACADEMIC
+      /* ACADEMIC */
+
       kcseIndex,
       kcseYear,
       kcseMeanGrade,
@@ -954,146 +831,60 @@ export async function POST(request: Request) {
       previousInstitution,
       highestQualification,
 
-      // COURSE
+      /* COURSE */
+
       course,
       intake,
 
-      // SPONSOR
+      /* SPONSOR */
+
       sponsorType,
       sponsorName,
       sponsorRelationship,
       sponsorMobile,
       sponsorEmail,
 
-      // GUARDIAN
+      /* GUARDIAN */
+
       guardianName,
       guardianRelationship,
       guardianMobile,
       guardianEmail,
 
-      // REQUIRED DOCUMENTS
+      /* DOCUMENTS */
+
       idDocument,
       kcseCertificate,
       passportPhoto,
 
-      // OPTIONAL SUPPORTING DOCUMENTS
-      JSON.stringify(supportingDocuments),
 
-      // APPLICATION STATUS
-      declaration,
-      APPLICATION_FEE,
-      'Pending',
-      'Pending',
+
+      /* APPLICATION STATUS */
+
+declaration,
+1500,
+mpesaCode,
+mpesaPhone,
+new Date(),
+'awaiting_approval',
+'Pending',
     ];
 
-    /* =====================================================
-       DATABASE TRANSACTION
+    // Do not log transaction codes, phone numbers, or applicant details.
+    console.log('Creating application with payment awaiting verification.');
 
-       Application and parent-student relationships are
-       saved in the same transaction.
-    ===================================================== */
+    const result = await pool.query(
+      query,
+      values
+    );
 
-    const client = await pool.connect();
+    const savedApplication =
+      result.rows[0];
 
-    let savedApplication: Record<string, any>;
-    let linkedParentIds: number[] = [];
-
-    try {
-      await client.query('BEGIN');
-
-      console.log(
-        'Inserting application into PostgreSQL:',
-        applicationNumber
-      );
-
-      /* ================================================
-         INSERT APPLICATION
-      ================================================ */
-
-      const result = await client.query(
-        query,
-        values
-      );
-
-      savedApplication = result.rows[0];
-
-      if (!savedApplication?.id) {
-        throw new Error(
-          'The application could not be saved.'
-        );
-      }
-
-      console.log(
-        'Application successfully inserted:',
-        savedApplication.application_number
-      );
-
-      /* ================================================
-         AUTOMATIC PARENT-STUDENT LINKING
-
-         Match existing active parent accounts using
-         guardian/sponsor contact information.
-
-         Ambiguous matches are skipped by the helper.
-      ================================================ */
-
-      linkedParentIds = await linkParentsToApplication(
-        client,
-        {
-          applicationId: Number(savedApplication.id),
-
-          guardian: {
-            name: guardianName,
-            phone: guardianMobile,
-            email: guardianEmail,
-            relationship: guardianRelationship,
-          },
-
-          sponsor:
-            sponsorType !== 'Self'
-              ? {
-                  name: sponsorName,
-                  phone: sponsorMobile,
-                  email: sponsorEmail,
-                  relationship: sponsorRelationship,
-                }
-              : null,
-        }
-      );
-
-      console.log(
-        'Parent accounts linked to application:',
-        linkedParentIds
-      );
-
-      /* ================================================
-         COMMIT TRANSACTION
-      ================================================ */
-
-      await client.query('COMMIT');
-
-      console.log(
-        'Application transaction committed successfully.'
-      );
-
-    } catch (transactionError) {
-      try {
-        await client.query('ROLLBACK');
-      } catch (rollbackError) {
-        console.error(
-          'APPLICATION TRANSACTION ROLLBACK ERROR:',
-          rollbackError
-        );
-      }
-
-      throw transactionError;
-
-    } finally {
-      client.release();
-    }
+    console.log('Application created successfully.');
 
     /* =====================================================
-       SUCCESS RESPONSE
+       SUCCESS
     ===================================================== */
 
     return NextResponse.json(
@@ -1101,10 +892,11 @@ export async function POST(request: Request) {
         success: true,
 
         message:
-          'Application submitted successfully.',
+          'Application and M-Pesa transaction details received. Payment is awaiting SMTC administrator verification.',
 
         application: {
-          id: savedApplication.id,
+          id:
+            savedApplication.id,
 
           application_number:
             savedApplication.application_number,
@@ -1124,40 +916,6 @@ export async function POST(request: Request) {
           application_status:
             savedApplication.application_status,
         },
-
-        documents: {
-          required: {
-            idDocument: true,
-            kcseCertificate: true,
-            passportPhoto: true,
-          },
-
-          optional: {
-            birthCertificate: Boolean(birthCertificate),
-
-            leavingCertificate: Boolean(leavingCertificate),
-
-            schoolTestimonials: Boolean(schoolTestimonials),
-
-            additionalAcademicCertificates:
-              additionalAcademicCertificates.length,
-
-            otherSupportingDocuments:
-              otherSupportingDocuments.length,
-          },
-        },
-
-        parent_linking: {
-          linked: linkedParentIds.length > 0,
-
-          linked_parents:
-            linkedParentIds.length,
-
-          message:
-            linkedParentIds.length > 0
-              ? 'Matching parent account(s) linked successfully.'
-              : 'No existing parent account was matched automatically.',
-        },
       },
       { status: 201 }
     );
@@ -1168,27 +926,16 @@ export async function POST(request: Request) {
       error
     );
 
-    // Remove any files uploaded before the failure.
-    await cleanupUploadedFiles(uploadedStoragePaths);
-
-    const message =
-      error instanceof Error
-        ? error.message
-        : 'An unexpected error occurred while submitting your application.';
-
-    const isValidationError =
-      /required|must be|exceeds the maximum|valid|not valid|please provide|please select|you must accept/i.test(
-        message
-      );
-
     return NextResponse.json(
       {
         success: false,
-        message,
+
+        message:
+          error instanceof Error
+            ? error.message
+            : 'An unexpected error occurred while submitting your application.',
       },
-      {
-        status: isValidationError ? 400 : 500,
-      }
+      { status: 500 }
     );
   }
 }
