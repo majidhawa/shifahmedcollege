@@ -6,10 +6,50 @@ declare global {
   var pgPool: Pool | undefined;
 }
 
-const pool =
-  global.pgPool ??
-  new Pool({
-    connectionString: process.env.DATABASE_URL,
+function getDatabaseConfig() {
+  const databaseUrl = process.env.DATABASE_URL?.trim();
+
+  if (!databaseUrl) {
+    throw new Error(
+      '[Database Configuration] DATABASE_URL is missing. Check your .env.local file.'
+    );
+  }
+
+  let parsedUrl: URL;
+
+  try {
+    parsedUrl = new URL(databaseUrl);
+  } catch {
+    throw new Error(
+      '[Database Configuration] DATABASE_URL is not a valid PostgreSQL connection URL.'
+    );
+  }
+
+  if (
+    parsedUrl.protocol !== 'postgres:' &&
+    parsedUrl.protocol !== 'postgresql:'
+  ) {
+    throw new Error(
+      '[Database Configuration] DATABASE_URL must use postgres:// or postgresql://.'
+    );
+  }
+
+  const password = decodeURIComponent(parsedUrl.password);
+
+  if (!password) {
+    throw new Error(
+      '[Database Configuration] DATABASE_URL does not contain a valid database password.'
+    );
+  }
+
+  return databaseUrl;
+}
+
+function createPool() {
+  const connectionString = getDatabaseConfig();
+
+  return new Pool({
+    connectionString,
 
     ssl:
       process.env.NODE_ENV === 'production'
@@ -28,6 +68,11 @@ const pool =
     statement_timeout: 60000,
     idle_in_transaction_session_timeout: 30000,
   });
+}
+
+const pool =
+  global.pgPool ??
+  createPool();
 
 // Reuse the same pool during development hot reloads.
 if (process.env.NODE_ENV !== 'production') {
@@ -43,14 +88,8 @@ pool.on('error', (error) => {
   });
 });
 
-// Default export for routes using:
-// import pool from '@/lib/db';
 export default pool;
 
-// Named export for files using:
-// import { pool } from '@/lib/db';
 export { pool };
 
-// Named export for files using:
-// import { sql } from '@/lib/db';
 export const sql = pool;

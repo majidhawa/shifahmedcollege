@@ -1,12 +1,11 @@
-import { NextRequest, NextResponse } from 'next/server';
-import { Pool } from 'pg';
-import { requireLecturer } from '@/lib/lecturer-auth';
 
-const pool = new Pool();
-const query = pool.query.bind(pool);
+import { NextRequest, NextResponse } from 'next/server';
+import pool from '@/lib/db';
+import { requireLecturer } from '@/lib/lecturer-auth';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
+export const revalidate = 0;
 
 /* -------------------------------------------------------------------------- */
 /* TYPES                                                                      */
@@ -51,13 +50,29 @@ type LessonPlanBody = {
 };
 
 /* -------------------------------------------------------------------------- */
+/* DATABASE QUERY HELPER                                                     */
+/* -------------------------------------------------------------------------- */
+
+async function query(text: string, values: unknown[] = []) {
+  return pool.query(text, values);
+}
+
+/* -------------------------------------------------------------------------- */
 /* HELPERS                                                                    */
 /* -------------------------------------------------------------------------- */
 
 function positiveId(value: unknown): number | null {
+  if (
+    value === null ||
+    value === undefined ||
+    String(value).trim() === ''
+  ) {
+    return null;
+  }
+
   const id = Number(value);
 
-  return Number.isInteger(id) && id > 0 ? id : null;
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
 }
 
 function text(value: unknown): string {
@@ -75,7 +90,7 @@ function optionalInteger(value: unknown): number | null {
 
   const number = Number(value);
 
-  return Number.isInteger(number) ? number : null;
+  return Number.isSafeInteger(number) ? number : null;
 }
 
 function validDate(value: string): boolean {
@@ -104,12 +119,27 @@ function validTime(value: string): boolean {
   return /^([01]\d|2[0-3]):[0-5]\d$/.test(value);
 }
 
+function jsonArray(value: unknown): unknown[] {
+  if (Array.isArray(value)) return value;
+
+  if (typeof value === 'string') {
+    try {
+      const parsed = JSON.parse(value);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+
+  return [];
+}
+
 /* -------------------------------------------------------------------------- */
 /* GET                                                                        */
 /* /api/lecturer/lesson-plans                                                 */
 /*                                                                            */
-/* Returns programmes, units, Scheme of Work entries, lesson plans and        */
-/* previously saved references.                                              */
+/* Returns assigned programmes, units, Scheme of Work entries, lesson plans  */
+/* and previously saved references.                                          */
 /* -------------------------------------------------------------------------- */
 
 export async function GET(_request: NextRequest) {
@@ -149,13 +179,13 @@ export async function GET(_request: NextRequest) {
             '[]'::json
           ) AS units
 
-        FROM lms_units u
+        FROM lms_lecturer_units lpr
+
+        INNER JOIN lms_units u
+          ON u.id = lpr.unit_id
 
         INNER JOIN lms_programs p
           ON p.id = u.program_id
-
-        INNER JOIN lms_lecturer_units lpr
-          ON lpr.unit_id = u.id
 
         WHERE lpr.lecturer_id = $1
 
@@ -164,7 +194,7 @@ export async function GET(_request: NextRequest) {
           p.name,
           p.level
 
-        ORDER BY p.name
+        ORDER BY p.name ASC
       `,
       [lecturer.id],
     );
@@ -174,23 +204,29 @@ export async function GET(_request: NextRequest) {
       name: string;
       level: string | null;
       units: unknown;
-    }) => ({
-      id: Number(row.id),
-      name: row.name,
-      level: row.level ?? '',
+    }) => {
+      const units = jsonArray(row.units);
 
-      units: Array.isArray(row.units)
-        ? row.units.map((unit: {
+      return {
+        id: Number(row.id),
+        name: row.name,
+        level: row.level ?? '',
+
+        units: units.map((unit: unknown) => {
+          const item = unit as {
             id: number | string;
             code: string | null;
             name: string;
-          }) => ({
-            id: Number(unit.id),
-            code: unit.code ?? null,
-            name: unit.name,
-          }))
-        : [],
-    }));
+          };
+
+          return {
+            id: Number(item.id),
+            code: item.code ?? null,
+            name: item.name,
+          };
+        }),
+      };
+    });
 
     /* ---------------------------------------------------------------------- */
     /* SCHEME OF WORK ENTRIES                                                 */
@@ -215,15 +251,47 @@ export async function GET(_request: NextRequest) {
           ON s.id = se.scheme_id
 
         WHERE s.lecturer_id = $1
+
           AND (
-            (s.unit_id IS NOT NULL AND EXISTS (
-              SELECT 1 FROM lms_lecturer_units lu
-              WHERE lu.lecturer_id = $1 AND lu.unit_id = s.unit_id
-            ))
-            OR (s.unit_id IS NULL AND EXISTS (
-              SELECT 1 FROM lms_lecturer_programs lp
-              WHERE lp.lecturer_id = $1 AND lp.program_id = s.program_id
-            ))
+            (
+              s.unit_id IS NOT NULL
+
+              AND EXISTS (
+                SELECT 1
+
+                FROM lms_lecturer_units lu
+
+                WHERE lu.lecturer_id = $1
+                  AND lu.unit_id = s.unit_id
+              )
+            )
+
+            OR
+
+            (
+              s.unit_id IS NULL
+
+              AND EXISTS (
+                SELECT 1
+
+                FROM lms_lecturer_programs lp
+
+                WHERE lp.lecturer_id = $1
+                  AND lp.program_id = s.program_id
+              )
+
+              AND EXISTS (
+                SELECT 1
+
+                FROM lms_lecturer_units lu
+
+                INNER JOIN lms_units u
+                  ON u.id = lu.unit_id
+
+                WHERE lu.lecturer_id = $1
+                  AND u.program_id = s.program_id
+              )
+            )
           )
 
         ORDER BY
@@ -257,7 +325,7 @@ export async function GET(_request: NextRequest) {
       schemeTitle: row.scheme_title ?? '',
 
       programId: Number(row.program_id),
-      unitId: Number(row.unit_id),
+      unitId: row.unit_id === null ? null : Number(row.unit_id),
     }));
 
     /* ---------------------------------------------------------------------- */
@@ -372,6 +440,7 @@ export async function GET(_request: NextRequest) {
 
         INNER JOIN lms_units u
           ON u.id = lp.unit_id
+         AND u.program_id = lp.program_id
 
         INNER JOIN lms_lecturer_units lpr
           ON lpr.unit_id = lp.unit_id
@@ -393,116 +462,137 @@ export async function GET(_request: NextRequest) {
       [lecturer.id],
     );
 
-    const lessonPlans = result.rows.map((row: Record<string, unknown>) => ({
-      id: Number(row.id),
+    const lessonPlans = result.rows.map(
+      (row: Record<string, unknown>) => ({
+        id: Number(row.id),
 
-      programId: Number(row.program_id),
-      unitId: Number(row.unit_id),
-      lecturerId: Number(row.lecturer_id),
+        programId: Number(row.program_id),
+        unitId: Number(row.unit_id),
+        lecturerId: Number(row.lecturer_id),
 
-      schemeEntryId: row.scheme_entry_id
-        ? Number(row.scheme_entry_id)
-        : null,
+        schemeEntryId:
+          row.scheme_entry_id !== null &&
+          row.scheme_entry_id !== undefined
+            ? Number(row.scheme_entry_id)
+            : null,
 
-      topicId: row.topic_id
-        ? Number(row.topic_id)
-        : null,
+        topicId:
+          row.topic_id !== null &&
+          row.topic_id !== undefined
+            ? Number(row.topic_id)
+            : null,
 
-      lessonDate: row.lesson_date
-        ? String(row.lesson_date).slice(0, 10)
-        : '',
+        lessonDate: row.lesson_date
+          ? String(row.lesson_date).slice(0, 10)
+          : '',
 
-      lessonTime: row.lesson_time
-        ? String(row.lesson_time).slice(0, 5)
-        : '',
+        lessonTime: row.lesson_time
+          ? String(row.lesson_time).slice(0, 5)
+          : '',
 
-      durationMinutes: row.duration_minutes !== null
-        ? Number(row.duration_minutes)
-        : null,
+        durationMinutes:
+          row.duration_minutes !== null &&
+          row.duration_minutes !== undefined
+            ? Number(row.duration_minutes)
+            : null,
 
-      topic: row.topic ?? '',
-      subtopic: row.subtopic ?? '',
+        topic: row.topic ?? '',
+        subtopic: row.subtopic ?? '',
 
-      generalObjective: row.general_objective ?? '',
-      specificObjectives: row.specific_objectives ?? '',
+        generalObjective: row.general_objective ?? '',
+        specificObjectives: row.specific_objectives ?? '',
 
-      priorKnowledge: row.prior_knowledge ?? '',
-      resources: row.resources ?? '',
+        priorKnowledge: row.prior_knowledge ?? '',
+        resources: row.resources ?? '',
 
-      introduction: row.introduction ?? '',
-      teacherActivities: row.teacher_activities ?? '',
-      learnerActivities: row.learner_activities ?? '',
+        introduction: row.introduction ?? '',
+        teacherActivities: row.teacher_activities ?? '',
+        learnerActivities: row.learner_activities ?? '',
 
-      assessment: row.assessment ?? '',
-      conclusion: row.conclusion ?? '',
-      assignment: row.assignment ?? '',
-      remarks: row.remarks ?? '',
+        assessment: row.assessment ?? '',
+        conclusion: row.conclusion ?? '',
+        assignment: row.assignment ?? '',
+        remarks: row.remarks ?? '',
 
-      trainerName: row.trainer_name ?? '',
-      trainerPhone: row.trainer_phone ?? '',
-      courseLevel: row.course_level ?? row.program_level ?? '',
+        trainerName: row.trainer_name ?? '',
+        trainerPhone: row.trainer_phone ?? '',
 
-      week: row.week_number !== null &&
-        row.week_number !== undefined
-        ? String(row.week_number)
-        : '',
+        courseLevel: row.course_level ?? row.program_level ?? '',
 
-      weekNumber: row.week_number !== null &&
-        row.week_number !== undefined
-        ? Number(row.week_number)
-        : null,
+        week:
+          row.week_number !== null &&
+          row.week_number !== undefined
+            ? String(row.week_number)
+            : '',
 
-      intake: row.intake ?? '',
+        weekNumber:
+          row.week_number !== null &&
+          row.week_number !== undefined
+            ? Number(row.week_number)
+            : null,
 
-      studentCount: row.student_count !== null
-        ? Number(row.student_count)
-        : null,
+        intake: row.intake ?? '',
 
-      competencyArea: row.competency_area ?? '',
-      references: row.lesson_references ?? '',
+        studentCount:
+          row.student_count !== null &&
+          row.student_count !== undefined
+            ? Number(row.student_count)
+            : null,
 
-      supervisorSignature: row.supervisor_signature ?? '',
+        competencyArea: row.competency_area ?? '',
+        references: row.lesson_references ?? '',
 
-      presentation: row.presentation ?? [],
+        supervisorSignature: row.supervisor_signature ?? '',
 
-      status: row.status,
+        presentation: jsonArray(row.presentation),
 
-      programName: row.program_name,
-      programLevel: row.program_level ?? '',
+        status: row.status,
 
-      unitCode: row.unit_code ?? null,
-      unitName: row.unit_name,
+        programName: row.program_name,
+        programLevel: row.program_level ?? '',
 
-      schemeId: row.scheme_id
-        ? Number(row.scheme_id)
-        : null,
+        unitCode: row.unit_code ?? null,
+        unitName: row.unit_name,
 
-      schemeTitle: row.scheme_title ?? null,
+        schemeId:
+          row.scheme_id !== null &&
+          row.scheme_id !== undefined
+            ? Number(row.scheme_id)
+            : null,
 
-      schemeWeekTopic: row.scheme_week_topic ?? null,
-      schemeWeekSubtopic: row.scheme_week_subtopic ?? null,
+        schemeTitle: row.scheme_title ?? null,
 
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-    }));
+        schemeWeekTopic: row.scheme_week_topic ?? null,
+        schemeWeekSubtopic: row.scheme_week_subtopic ?? null,
+
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+      }),
+    );
 
     /* ---------------------------------------------------------------------- */
     /* SUCCESS RESPONSE                                                       */
     /* ---------------------------------------------------------------------- */
 
-    return NextResponse.json({
-      success: true,
+    return NextResponse.json(
+      {
+        success: true,
 
-      lecturerName: lecturer.name,
+        lecturerName: lecturer.name,
 
-      programs,
-      schemeEntries,
+        programs,
+        schemeEntries,
 
-      lessonPlans,
+        lessonPlans,
 
-      savedReferences,
-    });
-
+        savedReferences,
+      },
+      {
+        headers: {
+          'Cache-Control': 'no-store, no-cache, must-revalidate',
+        },
+      },
+    );
   } catch (error: unknown) {
     console.error(
       'GET /api/lecturer/lesson-plans ERROR:',
@@ -512,9 +602,7 @@ export async function GET(_request: NextRequest) {
     return NextResponse.json(
       {
         success: false,
-        message: error instanceof Error
-          ? error.message
-          : 'Unable to load lesson plans.',
+        message: 'Unable to load lesson plans. Please try again.',
       },
       { status: 500 },
     );
@@ -541,6 +629,10 @@ export async function POST(request: NextRequest) {
         { status: 401 },
       );
     }
+
+    /* ---------------------------------------------------------------------- */
+    /* READ REQUEST BODY                                                      */
+    /* ---------------------------------------------------------------------- */
 
     let body: LessonPlanBody;
 
@@ -611,15 +703,14 @@ export async function POST(request: NextRequest) {
     const competencyArea = text(body.competencyArea);
     const lessonReferences = text(body.references);
 
-    const supervisorSignature = text(
-      body.supervisorSignature,
-    );
+    const supervisorSignature = text(body.supervisorSignature);
 
     const presentation = text(body.presentation);
 
-    const status = text(body.status) === 'completed'
-      ? 'completed'
-      : 'draft';
+    const status =
+      text(body.status).toLowerCase() === 'completed'
+        ? 'completed'
+        : 'draft';
 
     /* ---------------------------------------------------------------------- */
     /* BASIC VALIDATION                                                       */
@@ -658,7 +749,7 @@ export async function POST(request: NextRequest) {
     if (
       durationMinutes !== null &&
       (
-        !Number.isInteger(durationMinutes) ||
+        !Number.isSafeInteger(durationMinutes) ||
         durationMinutes <= 0
       )
     ) {
@@ -710,34 +801,41 @@ export async function POST(request: NextRequest) {
     }
 
     /* ---------------------------------------------------------------------- */
-    /* VERIFY PROGRAMME AND UNIT ACCESS                                       */
+    /* VERIFY LECTURER UNIT ASSIGNMENT                                        */
     /* ---------------------------------------------------------------------- */
+
+    // Use lms_lecturer_units as the source of truth.
+    // This supports lecturers assigned directly to units.
 
     const assignmentResult = await query(
       `
         SELECT
           p.id,
           p.name,
-          p.level
+          p.level,
 
-        FROM lms_lecturer_programs lp
+          u.id AS unit_id,
+          u.name AS unit_name,
+          u.code AS unit_code
 
-        INNER JOIN lms_programs p
-          ON p.id = lp.program_id
+        FROM lms_lecturer_units lu
 
         INNER JOIN lms_units u
-          ON u.program_id = lp.program_id
-         AND u.id = $3
+          ON u.id = lu.unit_id
 
-        WHERE lp.lecturer_id = $1
-          AND lp.program_id = $2
+        INNER JOIN lms_programs p
+          ON p.id = u.program_id
+
+        WHERE lu.lecturer_id = $1
+          AND lu.unit_id = $2
+          AND p.id = $3
 
         LIMIT 1
       `,
       [
         lecturer.id,
-        programId,
         unitId,
+        programId,
       ],
     );
 
@@ -829,12 +927,13 @@ export async function POST(request: NextRequest) {
           INNER JOIN lms_units u
             ON u.id = t.unit_id
 
-          INNER JOIN lms_lecturer_units lp
-            ON lp.unit_id = u.id
-           AND lp.lecturer_id = $2
+          INNER JOIN lms_lecturer_units lu
+            ON lu.unit_id = u.id
+           AND lu.lecturer_id = $2
 
           WHERE t.id = $1
             AND u.id = $3
+            AND u.program_id = $4
 
           LIMIT 1
         `,
@@ -842,6 +941,7 @@ export async function POST(request: NextRequest) {
           topicId,
           lecturer.id,
           unitId,
+          programId,
         ],
       );
 
@@ -993,6 +1093,10 @@ export async function POST(request: NextRequest) {
       ],
     );
 
+    if (!result.rows.length) {
+      throw new Error('The lesson plan could not be saved.');
+    }
+
     const lessonPlanId = Number(result.rows[0].id);
 
     /* ---------------------------------------------------------------------- */
@@ -1012,6 +1116,8 @@ export async function POST(request: NextRequest) {
           courseLevel,
 
           unitId,
+          unitName: selectedProgram.unit_name,
+          unitCode: selectedProgram.unit_code,
 
           lecturerId: lecturer.id,
           trainerName: lecturer.name,
@@ -1062,7 +1168,6 @@ export async function POST(request: NextRequest) {
       },
       { status: 201 },
     );
-
   } catch (error: unknown) {
     console.error(
       'POST /api/lecturer/lesson-plans ERROR:',
@@ -1072,9 +1177,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json(
       {
         success: false,
-        message: error instanceof Error
-          ? error.message
-          : 'Unable to create lesson plan.',
+        message: 'Unable to create lesson plan. Please try again.',
       },
       { status: 500 },
     );
