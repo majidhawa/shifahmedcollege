@@ -1,4 +1,6 @@
+
 import { NextRequest, NextResponse } from 'next/server';
+import type { PoolClient } from 'pg';
 
 import pool from '@/lib/db';
 import { requireLecturer } from '@/lib/lecturer-auth';
@@ -12,31 +14,25 @@ export const revalidate = 0;
 ========================================================= */
 
 type RouteContext = {
-  params: {
-    id: string;
-  };
+  params:
+    | { id: string }
+    | Promise<{ id: string }>;
 };
 
 type UpdateLiveClassBody = {
   programId?: number;
   unitId?: number;
-
   title?: string;
   description?: string | null;
-
   scheduledStart?: string;
   scheduledEnd?: string | null;
   durationMinutes?: number;
-
   recordingEnabled?: boolean;
   chatEnabled?: boolean;
-
   studentMicrophoneEnabled?: boolean;
   studentCameraEnabled?: boolean;
   studentScreenShareEnabled?: boolean;
-
   studentsCanJoinBeforeLecturer?: boolean;
-
   isLocked?: boolean;
 };
 
@@ -45,77 +41,128 @@ type LiveClassRow = {
   program_id: number;
   unit_id: number;
   lecturer_id: number;
-
   program_name: string;
   unit_name: string;
   unit_code: string | null;
   lecturer_name: string | null;
-
   title: string;
   description: string | null;
-
   room_code: string;
-
   scheduled_start: Date;
   scheduled_end: Date | null;
-
   actual_start: Date | null;
   actual_end: Date | null;
-
   status: string;
-
   recording_enabled: boolean;
   chat_enabled: boolean;
-
   student_microphone_enabled: boolean;
   student_camera_enabled: boolean;
   student_screen_share_enabled: boolean;
-
   students_can_join_before_lecturer: boolean;
-
   is_locked: boolean;
-
   recording_status: string | null;
-
   created_at: Date;
   updated_at: Date;
-
   participant_count: number;
   recording_count: number;
+};
+
+type ExistingLiveClass = {
+  id: number;
+  program_id: number;
+  unit_id: number;
+  lecturer_id: number;
+  title: string;
+  description: string | null;
+  scheduled_start: Date;
+  scheduled_end: Date | null;
+  status: string;
+  recording_enabled: boolean;
+  chat_enabled: boolean;
+  student_microphone_enabled: boolean;
+  student_camera_enabled: boolean;
+  student_screen_share_enabled: boolean;
+  students_can_join_before_lecturer: boolean;
+  is_locked: boolean;
 };
 
 /* =========================================================
    HELPERS
 ========================================================= */
 
-function getClassId(
-  params: RouteContext['params']
-): number | null {
+function errorResponse(
+  message: string,
+  status: number,
+  extra: Record<string, unknown> = {}
+) {
+  return NextResponse.json(
+    {
+      success: false,
+      message,
+      ...extra,
+    },
+    {
+      status,
+      headers: {
+        'Cache-Control': 'no-store',
+      },
+    }
+  );
+}
+
+function successResponse(
+  data: Record<string, unknown>,
+  status = 200
+) {
+  return NextResponse.json(
+    data,
+    {
+      status,
+      headers: {
+        'Cache-Control': 'no-store, no-cache, must-revalidate',
+      },
+    }
+  );
+}
+
+async function getClassId(
+  context: RouteContext
+): Promise<number | null> {
+  const params = await context.params;
   const id = Number(params.id);
 
-  if (
-    !Number.isInteger(id) ||
-    id <= 0
-  ) {
+  if (!Number.isSafeInteger(id) || id <= 0) {
     return null;
   }
 
   return id;
 }
 
-function isPositiveInteger(
-  value: unknown
-): value is number {
+function getLecturerId(
+  lecturer: { id?: string | number } | null | undefined
+): number | null {
+  if (!lecturer) {
+    return null;
+  }
+
+  const id = Number(lecturer.id);
+
+  if (!Number.isSafeInteger(id) || id <= 0) {
+    return null;
+  }
+
+  return id;
+}
+
+function isPositiveInteger(value: unknown): value is number {
   return (
     typeof value === 'number' &&
-    Number.isInteger(value) &&
+    Number.isSafeInteger(value) &&
     value > 0
   );
 }
 
-function isBoolean(
-  value: unknown
-): value is boolean {
+function isBoolean(value: unknown): value is boolean {
   return typeof value === 'boolean';
 }
 
@@ -137,13 +184,16 @@ function cleanString(
 }
 
 /*
- * HTML datetime-local values are interpreted as
- * Africa/Nairobi time when they do not contain
- * an explicit timezone.
+ * Interpret datetime-local values without an explicit
+ * timezone as Africa/Nairobi time (UTC+03:00).
+ *
+ * Supported examples:
+ * 2026-12-20T10:30
+ * 2026-12-20T10:30:00
+ * 2026-12-20T10:30:00+03:00
+ * 2026-12-20T07:30:00.000Z
  */
-function parseScheduledDate(
-  value: unknown
-): Date | null {
+function parseScheduledDate(value: unknown): Date | null {
   if (typeof value !== 'string') {
     return null;
   }
@@ -154,87 +204,49 @@ function parseScheduledDate(
     return null;
   }
 
-  let normalized = cleaned;
-
   const hasTimezone =
-    /Z$/i.test(normalized) ||
-    /[+-]\d{2}:\d{2}$/.test(normalized);
+    /Z$/i.test(cleaned) ||
+    /[+-]\d{2}:\d{2}$/.test(cleaned);
 
-  if (!hasTimezone) {
-    normalized =
-      normalized + ':00+03:00';
-  }
+  const normalized = hasTimezone
+    ? cleaned
+    : `${cleaned}+03:00`;
 
-  const date =
-    new Date(normalized);
+  const date = new Date(normalized);
 
-  if (
-    Number.isNaN(
-      date.getTime()
-    )
-  ) {
+  if (Number.isNaN(date.getTime())) {
     return null;
   }
 
   return date;
 }
 
-function serializeLiveClass(
-  row: LiveClassRow
-) {
+function serializeLiveClass(row: LiveClassRow) {
   return {
     id: Number(row.id),
+    programId: Number(row.program_id),
+    unitId: Number(row.unit_id),
+    lecturerId: Number(row.lecturer_id),
 
-    programId:
-      Number(row.program_id),
+    programName: row.program_name,
+    unitName: row.unit_name,
+    unitCode: row.unit_code,
+    lecturerName: row.lecturer_name,
 
-    unitId:
-      Number(row.unit_id),
+    title: row.title,
+    description: row.description,
+    roomCode: row.room_code,
 
-    lecturerId:
-      Number(row.lecturer_id),
+    scheduledStart: row.scheduled_start,
+    scheduledEnd: row.scheduled_end,
 
-    programName:
-      row.program_name,
+    actualStart: row.actual_start,
+    actualEnd: row.actual_end,
 
-    unitName:
-      row.unit_name,
+    status: row.status,
 
-    unitCode:
-      row.unit_code,
-
-    lecturerName:
-      row.lecturer_name,
-
-    title:
-      row.title,
-
-    description:
-      row.description,
-
-    roomCode:
-      row.room_code,
-
-    scheduledStart:
-      row.scheduled_start,
-
-    scheduledEnd:
-      row.scheduled_end,
-
-    actualStart:
-      row.actual_start,
-
-    actualEnd:
-      row.actual_end,
-
-    status:
-      row.status,
-
-    recordingEnabled:
-      row.recording_enabled,
-
-    chatEnabled:
-      row.chat_enabled,
+    recordingEnabled: row.recording_enabled,
+    chatEnabled: row.chat_enabled,
 
     studentMicrophoneEnabled:
       row.student_microphone_enabled,
@@ -248,33 +260,102 @@ function serializeLiveClass(
     studentsCanJoinBeforeLecturer:
       row.students_can_join_before_lecturer,
 
-    isLocked:
-      row.is_locked,
+    isLocked: row.is_locked,
+    recordingStatus: row.recording_status,
 
-    recordingStatus:
-      row.recording_status,
+    participantCount: Number(row.participant_count || 0),
+    recordingCount: Number(row.recording_count || 0),
 
-    participantCount:
-      Number(
-        row.participant_count || 0
-      ),
-
-    recordingCount:
-      Number(
-        row.recording_count || 0
-      ),
-
-    createdAt:
-      row.created_at,
-
-    updatedAt:
-      row.updated_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
   };
+}
+
+/*
+ * Shared SQL for retrieving a complete live class.
+ */
+async function fetchLiveClass(
+  classId: number,
+  lecturerId: number
+) {
+  return pool.query<LiveClassRow>(
+    `
+    SELECT
+      llc.id,
+      llc.program_id,
+      llc.unit_id,
+      llc.lecturer_id,
+
+      lp.name AS program_name,
+      lu.name AS unit_name,
+      lu.code AS unit_code,
+
+      usr.name AS lecturer_name,
+
+      llc.title,
+      llc.description,
+      llc.room_code,
+
+      llc.scheduled_start,
+      llc.scheduled_end,
+
+      llc.actual_start,
+      llc.actual_end,
+
+      llc.status,
+
+      llc.recording_enabled,
+      llc.chat_enabled,
+
+      llc.student_microphone_enabled,
+      llc.student_camera_enabled,
+      llc.student_screen_share_enabled,
+
+      llc.students_can_join_before_lecturer,
+
+      llc.is_locked,
+      llc.recording_status,
+
+      llc.created_at,
+      llc.updated_at,
+
+      (
+        SELECT COUNT(*)::integer
+        FROM lms_live_class_participants llcp
+        WHERE llcp.live_class_id = llc.id
+          AND llcp.role = 'student'
+          AND llcp.removed_at IS NULL
+      ) AS participant_count,
+
+      (
+        SELECT COUNT(*)::integer
+        FROM lms_live_class_recordings llcr
+        WHERE llcr.live_class_id = llc.id
+      ) AS recording_count
+
+    FROM lms_live_classes llc
+
+    INNER JOIN lms_programs lp
+      ON lp.id = llc.program_id
+
+    INNER JOIN lms_units lu
+      ON lu.id = llc.unit_id
+
+    INNER JOIN users usr
+      ON usr.id = llc.lecturer_id
+
+    WHERE llc.id = $1
+      AND llc.lecturer_id = $2
+
+    LIMIT 1
+    `,
+    [classId, lecturerId]
+  );
 }
 
 /* =========================================================
    GET
-   Get One Live Class
+   Retrieve One Live Class
 ========================================================= */
 
 export async function GET(
@@ -282,260 +363,146 @@ export async function GET(
   context: RouteContext
 ) {
   try {
-    const lecturer =
-      await requireLecturer();
+    const lecturer = await requireLecturer();
 
     if (!lecturer) {
-      return NextResponse.json(
-        {
-          success: false,
-          message:
-            'Lecturer authentication required.',
-        },
-        {
-          status: 401,
-        }
+      return errorResponse(
+        'Lecturer authentication required.',
+        401
       );
     }
 
-    const lecturerId =
-      Number(lecturer.id);
+    const lecturerId = getLecturerId(lecturer);
 
-    if (
-      !Number.isInteger(
-        lecturerId
-      ) ||
-      lecturerId <= 0
-    ) {
-      return NextResponse.json(
-        {
-          success: false,
-          message:
-            'Invalid lecturer session.',
-        },
-        {
-          status: 401,
-        }
+    if (lecturerId === null) {
+      return errorResponse(
+        'Invalid lecturer session.',
+        401
       );
     }
 
-    const classId =
-      getClassId(
-        context.params
-      );
+    const classId = await getClassId(context);
 
     if (classId === null) {
-      return NextResponse.json(
-        {
-          success: false,
-          message:
-            'Invalid live class ID.',
-        },
-        {
-          status: 400,
-        }
+      return errorResponse(
+        'Invalid live class ID.',
+        400
       );
     }
 
-    const result =
-      await pool.query<LiveClassRow>(
-        `
-        SELECT
-          llc.id,
-          llc.program_id,
-          llc.unit_id,
-          llc.lecturer_id,
+    /*
+     * Fetch the requested live class.
+     */
+    const result = await fetchLiveClass(
+      classId,
+      lecturerId
+    );
 
-          lp.name AS program_name,
-          lu.name AS unit_name,
-          lu.code AS unit_code,
-
-          usr.name AS lecturer_name,
-
-          llc.title,
-          llc.description,
-
-          llc.room_code,
-
-          llc.scheduled_start,
-          llc.scheduled_end,
-
-          llc.actual_start,
-          llc.actual_end,
-
-          llc.status,
-
-          llc.recording_enabled,
-          llc.chat_enabled,
-
-          llc.student_microphone_enabled,
-          llc.student_camera_enabled,
-          llc.student_screen_share_enabled,
-
-          llc.students_can_join_before_lecturer,
-
-          llc.is_locked,
-
-          llc.recording_status,
-
-          llc.created_at,
-          llc.updated_at,
-
-          (
-            SELECT COUNT(*)::integer
-            FROM lms_live_class_participants llcp
-            WHERE llcp.live_class_id = llc.id
-              AND llcp.role = 'student'
-              AND llcp.removed_at IS NULL
-          ) AS participant_count,
-
-          (
-            SELECT COUNT(*)::integer
-            FROM lms_live_class_recordings llcr
-            WHERE llcr.live_class_id = llc.id
-          ) AS recording_count
-
-        FROM lms_live_classes llc
-
-        INNER JOIN lms_programs lp
-          ON lp.id = llc.program_id
-
-        INNER JOIN lms_units lu
-          ON lu.id = llc.unit_id
-
-        INNER JOIN users usr
-          ON usr.id = llc.lecturer_id
-
-        WHERE llc.id = $1
-          AND llc.lecturer_id = $2
-
-        LIMIT 1
-        `,
-        [
-          classId,
-          lecturerId,
-        ]
-      );
-
-    if (
-      result.rowCount === 0
-    ) {
-      return NextResponse.json(
-        {
-          success: false,
-          message:
-            'Live class not found or you are not authorized to access it.',
-        },
-        {
-          status: 404,
-        }
+    if (result.rowCount === 0) {
+      return errorResponse(
+        'Live class not found or you are not authorized to access it.',
+        404
       );
     }
 
-    const liveClass =
-      serializeLiveClass(
-        result.rows[0]
-      );
+    const liveClass = serializeLiveClass(result.rows[0]);
 
     /*
-     * Get programs the lecturer can use.
+     * Get programs assigned to the lecturer.
+     *
+     * IMPORTANT:
+     * The outer program alias is p.
+     * ORDER BY must therefore use p.name.
      */
-    const programsResult =
-      await pool.query(
-        `
-        SELECT DISTINCT p.id, p.name
-        FROM lms_programs p
-        WHERE EXISTS (
-          SELECT 1 FROM lms_lecturer_programs llp
-          WHERE llp.program_id = p.id AND llp.lecturer_id = $1
-        ) OR EXISTS (
-          SELECT 1 FROM lms_lecturer_units lu
-          INNER JOIN lms_units u ON u.id = lu.unit_id
-          WHERE lu.lecturer_id = $1 AND u.program_id = p.id
-        )
-        ORDER BY lp.name ASC
-        `,
-        [lecturerId]
-      );
+    const programsResult = await pool.query<{
+      id: number;
+      name: string;
+    }>(
+      `
+      SELECT DISTINCT
+        p.id,
+        p.name
+
+      FROM lms_programs p
+
+      WHERE EXISTS (
+        SELECT 1
+        FROM lms_lecturer_programs llp
+        WHERE llp.program_id = p.id
+          AND llp.lecturer_id = $1
+      )
+
+      OR EXISTS (
+        SELECT 1
+        FROM lms_lecturer_units llu
+
+        INNER JOIN lms_units u
+          ON u.id = llu.unit_id
+
+        WHERE llu.lecturer_id = $1
+          AND u.program_id = p.id
+      )
+
+      ORDER BY p.name ASC
+      `,
+      [lecturerId]
+    );
 
     /*
-     * Get units the lecturer can use.
+     * Get units assigned to the lecturer.
      */
-    const unitsResult =
-      await pool.query(
-        `
-        SELECT
-          lu.id,
-          lu.program_id,
-          lu.name,
-          lu.code
-        FROM lms_units lu
-        WHERE EXISTS (
-          SELECT 1 FROM lms_lecturer_units llu
-          WHERE llu.lecturer_id = $1 AND llu.unit_id = lu.id
-        ) OR EXISTS (
-          SELECT 1 FROM lms_lecturer_programs llp
-          WHERE llp.lecturer_id = $1 AND llp.program_id = lu.program_id
-        )
-        ORDER BY
-          lu.program_id ASC,
-          lu.name ASC
-        `,
-        [lecturerId]
-      );
+    const unitsResult = await pool.query<{
+      id: number;
+      program_id: number;
+      name: string;
+      code: string | null;
+    }>(
+      `
+      SELECT
+        lu.id,
+        lu.program_id,
+        lu.name,
+        lu.code
 
-    return NextResponse.json(
+      FROM lms_units lu
+
+      WHERE EXISTS (
+        SELECT 1
+        FROM lms_lecturer_units llu
+        WHERE llu.lecturer_id = $1
+          AND llu.unit_id = lu.id
+      )
+
+      OR EXISTS (
+        SELECT 1
+        FROM lms_lecturer_programs llp
+        WHERE llp.lecturer_id = $1
+          AND llp.program_id = lu.program_id
+      )
+
+      ORDER BY
+        lu.program_id ASC,
+        lu.name ASC
+      `,
+      [lecturerId]
+    );
+
+    return successResponse(
       {
         success: true,
-
         class: liveClass,
 
-        programs:
-          programsResult.rows.map(
-            (
-              program: {
-                id: number;
-                name: string;
-              }
-            ) => ({
-              id: Number(
-                program.id
-              ),
-              name:
-                program.name,
-            })
-          ),
+        programs: programsResult.rows.map((program) => ({
+          id: Number(program.id),
+          name: program.name,
+        })),
 
-        units:
-          unitsResult.rows.map(
-            (
-              unit: {
-                id: number;
-                program_id: number;
-                name: string;
-                code: string | null;
-              }
-            ) => ({
-              id: Number(
-                unit.id
-              ),
-              programId:
-                Number(
-                  unit.program_id
-                ),
-              name:
-                unit.name,
-              code:
-                unit.code,
-            })
-          ),
-      },
-      {
-        status: 200,
-        headers: {
-          'Cache-Control':
-            'no-store, no-cache, must-revalidate',
-        },
+        units: unitsResult.rows.map((unit) => ({
+          id: Number(unit.id),
+          programId: Number(unit.program_id),
+          name: unit.name,
+          code: unit.code,
+        })),
       }
     );
   } catch (error) {
@@ -544,15 +511,9 @@ export async function GET(
       error
     );
 
-    return NextResponse.json(
-      {
-        success: false,
-        message:
-          'Failed to load the live class.',
-      },
-      {
-        status: 500,
-      }
+    return errorResponse(
+      'Failed to load the live class.',
+      500
     );
   }
 }
@@ -566,895 +527,516 @@ export async function PATCH(
   request: NextRequest,
   context: RouteContext
 ) {
-  const client =
-    await pool.connect();
+  let client: PoolClient | null = null;
+
+  let transactionStarted = false;
 
   try {
-    const lecturer =
-      await requireLecturer();
+    const lecturer = await requireLecturer();
 
     if (!lecturer) {
-      return NextResponse.json(
-        {
-          success: false,
-          message:
-            'Lecturer authentication required.',
-        },
-        {
-          status: 401,
-        }
+      return errorResponse(
+        'Lecturer authentication required.',
+        401
       );
     }
 
-    const lecturerId =
-      Number(lecturer.id);
+    const lecturerId = getLecturerId(lecturer);
 
-    if (
-      !Number.isInteger(
-        lecturerId
-      ) ||
-      lecturerId <= 0
-    ) {
-      return NextResponse.json(
-        {
-          success: false,
-          message:
-            'Invalid lecturer session.',
-        },
-        {
-          status: 401,
-        }
+    if (lecturerId === null) {
+      return errorResponse(
+        'Invalid lecturer session.',
+        401
       );
     }
 
-    const classId =
-      getClassId(
-        context.params
-      );
+    const classId = await getClassId(context);
 
     if (classId === null) {
-      return NextResponse.json(
-        {
-          success: false,
-          message:
-            'Invalid live class ID.',
-        },
-        {
-          status: 400,
-        }
+      return errorResponse(
+        'Invalid live class ID.',
+        400
       );
     }
 
     let body: UpdateLiveClassBody;
 
     try {
-      body =
-        (await request.json()) as UpdateLiveClassBody;
+      body = await request.json() as UpdateLiveClassBody;
     } catch {
-      return NextResponse.json(
-        {
-          success: false,
-          message:
-            'Invalid JSON request body.',
-        },
-        {
-          status: 400,
-        }
+      return errorResponse(
+        'Invalid JSON request body.',
+        400
       );
     }
-
-    await client.query(
-      'BEGIN'
-    );
-
-    /*
-     * Lock the exact class being edited.
-     */
-    const existingResult =
-      await client.query(
-        `
-        SELECT
-          id,
-          program_id,
-          unit_id,
-          lecturer_id,
-          title,
-          description,
-          scheduled_start,
-          scheduled_end,
-          status,
-          recording_enabled,
-          chat_enabled,
-          student_microphone_enabled,
-          student_camera_enabled,
-          student_screen_share_enabled,
-          students_can_join_before_lecturer,
-          is_locked,
-          recording_status
-        FROM lms_live_classes
-        WHERE id = $1
-          AND lecturer_id = $2
-        FOR UPDATE
-        `,
-        [
-          classId,
-          lecturerId,
-        ]
-      );
 
     if (
-      existingResult.rowCount === 0
+      !body ||
+      typeof body !== 'object' ||
+      Array.isArray(body)
     ) {
-      await client.query(
-        'ROLLBACK'
-      );
-
-      return NextResponse.json(
-        {
-          success: false,
-          message:
-            'Live class not found or you are not authorized to edit it.',
-        },
-        {
-          status: 404,
-        }
+      return errorResponse(
+        'Invalid request body.',
+        400
       );
     }
 
-    const existing =
-      existingResult.rows[0];
+    client = await pool.connect();
+
+    await client.query('BEGIN');
+    transactionStarted = true;
 
     /*
-     * Once a class has ended or been cancelled,
-     * its schedule should not be edited.
+     * Lock the class being edited.
+     */
+    const existingResult = await client.query<ExistingLiveClass>(
+      `
+      SELECT
+        id,
+        program_id,
+        unit_id,
+        lecturer_id,
+        title,
+        description,
+        scheduled_start,
+        scheduled_end,
+        status,
+        recording_enabled,
+        chat_enabled,
+        student_microphone_enabled,
+        student_camera_enabled,
+        student_screen_share_enabled,
+        students_can_join_before_lecturer,
+        is_locked
+
+      FROM lms_live_classes
+
+      WHERE id = $1
+        AND lecturer_id = $2
+
+      FOR UPDATE
+      `,
+      [classId, lecturerId]
+    );
+
+    if (existingResult.rowCount === 0) {
+      await client.query('ROLLBACK');
+      transactionStarted = false;
+
+      return errorResponse(
+        'Live class not found or you are not authorized to edit it.',
+        404
+      );
+    }
+
+    const existing = existingResult.rows[0];
+
+    /*
+     * Prevent editing ended or cancelled classes.
      */
     if (
       existing.status === 'ended' ||
       existing.status === 'cancelled'
     ) {
-      await client.query(
-        'ROLLBACK'
-      );
+      await client.query('ROLLBACK');
+      transactionStarted = false;
 
-      return NextResponse.json(
-        {
-          success: false,
-          message:
-            'An ended or cancelled class cannot be edited.',
-        },
-        {
-          status: 400,
-        }
+      return errorResponse(
+        'An ended or cancelled class cannot be edited.',
+        400
       );
     }
 
     /*
-     * Determine final Program and Unit.
+     * Validate program and unit IDs.
      */
     const programId =
       body.programId !== undefined
         ? Number(body.programId)
-        : Number(
-            existing.program_id
-          );
+        : Number(existing.program_id);
 
     const unitId =
       body.unitId !== undefined
         ? Number(body.unitId)
-        : Number(
-            existing.unit_id
-          );
+        : Number(existing.unit_id);
 
-    if (
-      !isPositiveInteger(
-        programId
-      )
-    ) {
-      await client.query(
-        'ROLLBACK'
-      );
+    if (!isPositiveInteger(programId)) {
+      await client.query('ROLLBACK');
+      transactionStarted = false;
 
-      return NextResponse.json(
-        {
-          success: false,
-          message:
-            'Invalid program.',
-        },
-        {
-          status: 400,
-        }
+      return errorResponse(
+        'Invalid program.',
+        400
       );
     }
 
-    if (
-      !isPositiveInteger(
-        unitId
-      )
-    ) {
-      await client.query(
-        'ROLLBACK'
-      );
+    if (!isPositiveInteger(unitId)) {
+      await client.query('ROLLBACK');
+      transactionStarted = false;
 
-      return NextResponse.json(
-        {
-          success: false,
-          message:
-            'Invalid unit.',
-        },
-        {
-          status: 400,
-        }
+      return errorResponse(
+        'Invalid unit.',
+        400
       );
     }
 
     /*
-     * Verify lecturer authorization for the
-     * selected Program.
+     * Verify that the selected unit belongs to
+     * the selected program and that the lecturer
+     * has permission to use it.
      */
-    const authorizationResult =
-      await client.query(
-        `
-        SELECT 1
-        FROM lms_units u
-        WHERE u.program_id = $2
-          AND ($3::integer IS NULL OR u.id = $3)
-          AND (
-            EXISTS (SELECT 1 FROM lms_lecturer_units lu WHERE lu.lecturer_id = $1 AND lu.unit_id = u.id)
-            OR EXISTS (SELECT 1 FROM lms_lecturer_programs lp WHERE lp.lecturer_id = $1 AND lp.program_id = u.program_id)
+    const authorizationResult = await client.query(
+      `
+      SELECT 1
+
+      FROM lms_units u
+
+      WHERE u.id = $1
+        AND u.program_id = $2
+
+        AND (
+          EXISTS (
+            SELECT 1
+            FROM lms_lecturer_units llu
+            WHERE llu.lecturer_id = $3
+              AND llu.unit_id = u.id
           )
-        LIMIT 1
-        `,
-        [
-          lecturerId,
-          programId,
-          unitId,
-        ]
-      );
 
-    if (
-      authorizationResult.rowCount === 0
-    ) {
-      await client.query(
-        'ROLLBACK'
-      );
-
-      return NextResponse.json(
-        {
-          success: false,
-          message:
-            'You are not authorized to use this program.',
-        },
-        {
-          status: 403,
-        }
-      );
-    }
-
-    /*
-     * Verify Unit belongs to Program.
-     */
-    const unitResult =
-      await client.query(
-        `
-        SELECT
-          id,
-          program_id,
-          name,
-          code
-        FROM lms_units u
-        WHERE u.id = $1
-          AND u.program_id = $2
-          AND (
-            EXISTS (SELECT 1 FROM lms_lecturer_units lu WHERE lu.lecturer_id = $3 AND lu.unit_id = u.id)
-            OR EXISTS (SELECT 1 FROM lms_lecturer_programs lp WHERE lp.lecturer_id = $3 AND lp.program_id = u.program_id)
+          OR EXISTS (
+            SELECT 1
+            FROM lms_lecturer_programs llp
+            WHERE llp.lecturer_id = $3
+              AND llp.program_id = u.program_id
           )
-        LIMIT 1
-        `,
-        [
-          unitId,
-          programId,
-          lecturerId,
-        ]
-      );
+        )
 
-    if (
-      unitResult.rowCount === 0
-    ) {
-      await client.query(
-        'ROLLBACK'
-      );
+      LIMIT 1
+      `,
+      [unitId, programId, lecturerId]
+    );
 
-      return NextResponse.json(
-        {
-          success: false,
-          message:
-            'The selected unit does not belong to the selected program.',
-        },
-        {
-          status: 400,
-        }
+    if (authorizationResult.rowCount === 0) {
+      await client.query('ROLLBACK');
+      transactionStarted = false;
+
+      return errorResponse(
+        'You are not authorized to use the selected program or unit.',
+        403
       );
     }
 
     /*
-     * Title.
+     * Validate title.
      */
-    let title =
-      existing.title;
+    let title = existing.title;
 
-    if (
-      body.title !== undefined
-    ) {
-      const suppliedTitle =
-        cleanString(
-          body.title,
-          200
-        );
+    if (body.title !== undefined) {
+      const suppliedTitle = cleanString(
+        body.title,
+        200
+      );
 
       if (!suppliedTitle) {
-        await client.query(
-          'ROLLBACK'
-        );
+        await client.query('ROLLBACK');
+        transactionStarted = false;
 
-        return NextResponse.json(
-          {
-            success: false,
-            message:
-              'Live class title cannot be empty.',
-          },
-          {
-            status: 400,
-          }
+        return errorResponse(
+          'Live class title cannot be empty.',
+          400
         );
       }
 
-      title =
-        suppliedTitle;
+      title = suppliedTitle;
     }
 
     /*
-     * Description.
+     * Validate description.
      */
-    let description =
-      existing.description;
+    let description: string | null = existing.description;
 
-    if (
-      body.description !== undefined
-    ) {
-      if (
-        body.description === null
-      ) {
+    if (body.description !== undefined) {
+      if (body.description === null) {
         description = null;
+      } else if (typeof body.description !== 'string') {
+        await client.query('ROLLBACK');
+        transactionStarted = false;
+
+        return errorResponse(
+          'Description must be a string or null.',
+          400
+        );
       } else {
         description =
-          cleanString(
-            body.description,
-            5000
-          );
+          body.description.trim().slice(0, 5000) || null;
       }
     }
 
     /*
-     * Scheduled start.
+     * Validate scheduled start.
      */
-    let scheduledStart =
-      new Date(
-        existing.scheduled_start
+    let scheduledStart = new Date(existing.scheduled_start);
+
+    if (body.scheduledStart !== undefined) {
+      const parsedStart = parseScheduledDate(
+        body.scheduledStart
       );
 
-    if (
-      body.scheduledStart !== undefined
-    ) {
-      const parsedStart =
-        parseScheduledDate(
-          body.scheduledStart
-        );
-
       if (!parsedStart) {
-        await client.query(
-          'ROLLBACK'
-        );
+        await client.query('ROLLBACK');
+        transactionStarted = false;
 
-        return NextResponse.json(
-          {
-            success: false,
-            message:
-              'Invalid scheduled start time.',
-          },
-          {
-            status: 400,
-          }
+        return errorResponse(
+          'Invalid scheduled start time.',
+          400
         );
       }
 
-      scheduledStart =
-        parsedStart;
+      scheduledStart = parsedStart;
     }
 
     /*
-     * Scheduled end.
+     * Validate scheduled end.
      */
-    let scheduledEnd:
-      Date | null =
+    let scheduledEnd: Date | null =
       existing.scheduled_end
-        ? new Date(
-            existing.scheduled_end
-          )
+        ? new Date(existing.scheduled_end)
         : null;
 
-    if (
-      body.scheduledEnd !== undefined
-    ) {
+    if (body.scheduledEnd !== undefined) {
       if (
         body.scheduledEnd === null ||
         body.scheduledEnd === ''
       ) {
         scheduledEnd = null;
       } else {
-        const parsedEnd =
-          parseScheduledDate(
-            body.scheduledEnd
-          );
+        const parsedEnd = parseScheduledDate(
+          body.scheduledEnd
+        );
 
         if (!parsedEnd) {
-          await client.query(
-            'ROLLBACK'
-          );
+          await client.query('ROLLBACK');
+          transactionStarted = false;
 
-          return NextResponse.json(
-            {
-              success: false,
-              message:
-                'Invalid scheduled end time.',
-            },
-            {
-              status: 400,
-            }
+          return errorResponse(
+            'Invalid scheduled end time.',
+            400
           );
         }
 
-        scheduledEnd =
-          parsedEnd;
+        scheduledEnd = parsedEnd;
       }
     }
 
     /*
-     * Optional duration support.
+     * Calculate scheduled end from duration
+     * when an explicit end time is not supplied.
      */
     if (
       body.durationMinutes !== undefined &&
       body.scheduledEnd === undefined
     ) {
-      const durationMinutes =
-        Number(
-          body.durationMinutes
-        );
+      const durationMinutes = Number(
+        body.durationMinutes
+      );
 
       if (
-        !Number.isInteger(
-          durationMinutes
-        ) ||
+        !Number.isSafeInteger(durationMinutes) ||
         durationMinutes <= 0
       ) {
-        await client.query(
-          'ROLLBACK'
-        );
+        await client.query('ROLLBACK');
+        transactionStarted = false;
 
-        return NextResponse.json(
-          {
-            success: false,
-            message:
-              'Duration must be a positive number of minutes.',
-          },
-          {
-            status: 400,
-          }
+        return errorResponse(
+          'Duration must be a positive number of minutes.',
+          400
         );
       }
 
-      scheduledEnd =
-        new Date(
-          scheduledStart.getTime() +
-            durationMinutes *
-              60 *
-              1000
-        );
-    }
-
-    if (
-      scheduledEnd &&
-      scheduledEnd.getTime() <=
-        scheduledStart.getTime()
-    ) {
-      await client.query(
-        'ROLLBACK'
-      );
-
-      return NextResponse.json(
-        {
-          success: false,
-          message:
-            'The class end time must be after the start time.',
-        },
-        {
-          status: 400,
-        }
+      scheduledEnd = new Date(
+        scheduledStart.getTime() +
+          durationMinutes * 60 * 1000
       );
     }
 
     /*
-     * Scheduled classes must remain in the future
-     * when their schedule is being changed.
-     *
-     * A currently live class can keep its existing
-     * schedule.
+     * Ensure the end time is after the start time.
+     */
+    if (
+      scheduledEnd &&
+      scheduledEnd.getTime() <= scheduledStart.getTime()
+    ) {
+      await client.query('ROLLBACK');
+      transactionStarted = false;
+
+      return errorResponse(
+        'The class end time must be after the start time.',
+        400
+      );
+    }
+
+    /*
+     * Scheduled classes must have a future start time.
      */
     if (
       existing.status === 'scheduled' &&
-      scheduledStart.getTime() <=
-        Date.now()
+      scheduledStart.getTime() <= Date.now()
     ) {
-      await client.query(
-        'ROLLBACK'
-      );
+      await client.query('ROLLBACK');
+      transactionStarted = false;
 
-      return NextResponse.json(
-        {
-          success: false,
-          message:
-            'A scheduled class must have a future start time.',
-        },
-        {
-          status: 400,
-        }
+      return errorResponse(
+        'A scheduled class must have a future start time.',
+        400
       );
     }
 
     /*
-     * Boolean settings.
+     * Validate all boolean settings.
      */
-    let recordingEnabled =
-      Boolean(
-        existing.recording_enabled
-      );
+    const booleanSettings = [
+      {
+        key: 'recordingEnabled',
+        current: Boolean(existing.recording_enabled),
+      },
+      {
+        key: 'chatEnabled',
+        current: Boolean(existing.chat_enabled),
+      },
+      {
+        key: 'studentMicrophoneEnabled',
+        current: Boolean(existing.student_microphone_enabled),
+      },
+      {
+        key: 'studentCameraEnabled',
+        current: Boolean(existing.student_camera_enabled),
+      },
+      {
+        key: 'studentScreenShareEnabled',
+        current: Boolean(existing.student_screen_share_enabled),
+      },
+      {
+        key: 'studentsCanJoinBeforeLecturer',
+        current: Boolean(existing.students_can_join_before_lecturer),
+      },
+      {
+        key: 'isLocked',
+        current: Boolean(existing.is_locked),
+      },
+    ] as const;
 
-    let chatEnabled =
-      Boolean(
-        existing.chat_enabled
-      );
+    const booleanValues: Record<string, boolean> = {};
 
-    let studentMicrophoneEnabled =
-      Boolean(
-        existing.student_microphone_enabled
-      );
+    for (const setting of booleanSettings) {
+      const suppliedValue = (
+        body as Record<string, unknown>
+      )[setting.key];
 
-    let studentCameraEnabled =
-      Boolean(
-        existing.student_camera_enabled
-      );
+      if (suppliedValue === undefined) {
+        booleanValues[setting.key] = setting.current;
+        continue;
+      }
 
-    let studentScreenShareEnabled =
-      Boolean(
-        existing.student_screen_share_enabled
-      );
+      if (!isBoolean(suppliedValue)) {
+        await client.query('ROLLBACK');
+        transactionStarted = false;
 
-    let studentsCanJoinBeforeLecturer =
-      Boolean(
-        existing.students_can_join_before_lecturer
-      );
-
-    let isLocked =
-      Boolean(
-        existing.is_locked
-      );
-
-    if (
-      body.recordingEnabled !== undefined
-    ) {
-      if (
-        !isBoolean(
-          body.recordingEnabled
-        )
-      ) {
-        await client.query(
-          'ROLLBACK'
-        );
-
-        return NextResponse.json(
-          {
-            success: false,
-            message:
-              'recordingEnabled must be a boolean.',
-          },
-          {
-            status: 400,
-          }
+        return errorResponse(
+          `${setting.key} must be a boolean.`,
+          400
         );
       }
 
-      recordingEnabled =
-        body.recordingEnabled;
+      booleanValues[setting.key] = suppliedValue;
     }
 
-    if (
-      body.chatEnabled !== undefined
-    ) {
-      if (
-        !isBoolean(
-          body.chatEnabled
-        )
-      ) {
-        await client.query(
-          'ROLLBACK'
-        );
+    const recordingEnabled =
+      booleanValues.recordingEnabled;
 
-        return NextResponse.json(
-          {
-            success: false,
-            message:
-              'chatEnabled must be a boolean.',
-          },
-          {
-            status: 400,
-          }
-        );
-      }
+    const chatEnabled =
+      booleanValues.chatEnabled;
 
-      chatEnabled =
-        body.chatEnabled;
-    }
+    const studentMicrophoneEnabled =
+      booleanValues.studentMicrophoneEnabled;
 
-    if (
-      body.studentMicrophoneEnabled !==
-      undefined
-    ) {
-      if (
-        !isBoolean(
-          body.studentMicrophoneEnabled
-        )
-      ) {
-        await client.query(
-          'ROLLBACK'
-        );
+    const studentCameraEnabled =
+      booleanValues.studentCameraEnabled;
 
-        return NextResponse.json(
-          {
-            success: false,
-            message:
-              'studentMicrophoneEnabled must be a boolean.',
-          },
-          {
-            status: 400,
-          }
-        );
-      }
+    const studentScreenShareEnabled =
+      booleanValues.studentScreenShareEnabled;
 
-      studentMicrophoneEnabled =
-        body.studentMicrophoneEnabled;
-    }
+    const studentsCanJoinBeforeLecturer =
+      booleanValues.studentsCanJoinBeforeLecturer;
 
-    if (
-      body.studentCameraEnabled !==
-      undefined
-    ) {
-      if (
-        !isBoolean(
-          body.studentCameraEnabled
-        )
-      ) {
-        await client.query(
-          'ROLLBACK'
-        );
-
-        return NextResponse.json(
-          {
-            success: false,
-            message:
-              'studentCameraEnabled must be a boolean.',
-          },
-          {
-            status: 400,
-          }
-        );
-      }
-
-      studentCameraEnabled =
-        body.studentCameraEnabled;
-    }
-
-    if (
-      body.studentScreenShareEnabled !==
-      undefined
-    ) {
-      if (
-        !isBoolean(
-          body.studentScreenShareEnabled
-        )
-      ) {
-        await client.query(
-          'ROLLBACK'
-        );
-
-        return NextResponse.json(
-          {
-            success: false,
-            message:
-              'studentScreenShareEnabled must be a boolean.',
-          },
-          {
-            status: 400,
-          }
-        );
-      }
-
-      studentScreenShareEnabled =
-        body.studentScreenShareEnabled;
-    }
-
-    if (
-      body.studentsCanJoinBeforeLecturer !==
-      undefined
-    ) {
-      if (
-        !isBoolean(
-          body.studentsCanJoinBeforeLecturer
-        )
-      ) {
-        await client.query(
-          'ROLLBACK'
-        );
-
-        return NextResponse.json(
-          {
-            success: false,
-            message:
-              'studentsCanJoinBeforeLecturer must be a boolean.',
-          },
-          {
-            status: 400,
-          }
-        );
-      }
-
-      studentsCanJoinBeforeLecturer =
-        body.studentsCanJoinBeforeLecturer;
-    }
-
-    if (
-      body.isLocked !== undefined
-    ) {
-      if (
-        !isBoolean(
-          body.isLocked
-        )
-      ) {
-        await client.query(
-          'ROLLBACK'
-        );
-
-        return NextResponse.json(
-          {
-            success: false,
-            message:
-              'isLocked must be a boolean.',
-          },
-          {
-            status: 400,
-          }
-        );
-      }
-
-      isLocked =
-        body.isLocked;
-    }
+    const isLocked =
+      booleanValues.isLocked;
 
     /*
-     * Update the exact class.
+     * Update the live class.
      *
-     * recording_status is deliberately NOT changed
-     * here. The existing value must be controlled by
-     * the recording lifecycle.
+     * recording_status is intentionally not modified.
      */
-    const updateResult =
-      await client.query<LiveClassRow>(
-        `
-        UPDATE lms_live_classes
-        SET
-          program_id = $1,
-          unit_id = $2,
-          title = $3,
-          description = $4,
-          scheduled_start = $5,
-          scheduled_end = $6,
+    const updateResult = await client.query(
+      `
+      UPDATE lms_live_classes
 
-          recording_enabled = $7,
-          chat_enabled = $8,
+      SET
+        program_id = $1,
+        unit_id = $2,
+        title = $3,
+        description = $4,
 
-          student_microphone_enabled = $9,
-          student_camera_enabled = $10,
-          student_screen_share_enabled = $11,
+        scheduled_start = $5,
+        scheduled_end = $6,
 
-          students_can_join_before_lecturer = $12,
+        recording_enabled = $7,
+        chat_enabled = $8,
 
-          is_locked = $13,
+        student_microphone_enabled = $9,
+        student_camera_enabled = $10,
+        student_screen_share_enabled = $11,
 
-          updated_at = NOW()
+        students_can_join_before_lecturer = $12,
 
-        WHERE id = $14
-          AND lecturer_id = $15
+        is_locked = $13,
 
-        RETURNING
-          id,
-          program_id,
-          unit_id,
-          lecturer_id,
-          title,
-          description,
-          room_code,
-          scheduled_start,
-          scheduled_end,
-          actual_start,
-          actual_end,
-          status,
-          recording_enabled,
-          chat_enabled,
-          student_microphone_enabled,
-          student_camera_enabled,
-          student_screen_share_enabled,
-          students_can_join_before_lecturer,
-          is_locked,
-          recording_status,
-          created_at,
-          updated_at
-        `,
-        [
-          programId,
-          unitId,
-          title,
-          description,
-          scheduledStart,
-          scheduledEnd,
+        updated_at = NOW()
 
-          recordingEnabled,
-          chatEnabled,
+      WHERE id = $14
+        AND lecturer_id = $15
 
-          studentMicrophoneEnabled,
-          studentCameraEnabled,
-          studentScreenShareEnabled,
+      RETURNING id
+      `,
+      [
+        programId,
+        unitId,
+        title,
+        description,
+        scheduledStart,
+        scheduledEnd,
+        recordingEnabled,
+        chatEnabled,
+        studentMicrophoneEnabled,
+        studentCameraEnabled,
+        studentScreenShareEnabled,
+        studentsCanJoinBeforeLecturer,
+        isLocked,
+        classId,
+        lecturerId,
+      ]
+    );
 
-          studentsCanJoinBeforeLecturer,
+    if (updateResult.rowCount === 0) {
+      await client.query('ROLLBACK');
+      transactionStarted = false;
 
-          isLocked,
-
-          classId,
-          lecturerId,
-        ]
-      );
-
-    if (
-      updateResult.rowCount === 0
-    ) {
-      await client.query(
-        'ROLLBACK'
-      );
-
-      return NextResponse.json(
-        {
-          success: false,
-          message:
-            'The live class could not be updated.',
-        },
-        {
-          status: 404,
-        }
+      return errorResponse(
+        'The live class could not be updated.',
+        404
       );
     }
 
-    const updatedClass =
-      updateResult.rows[0];
-
     /*
-     * Log update event.
+     * Record the update event.
      */
     await client.query(
       `
@@ -1464,6 +1046,7 @@ export async function PATCH(
         event_type,
         event_data
       )
+
       VALUES (
         $1,
         $2,
@@ -1480,135 +1063,130 @@ export async function PATCH(
           unitId,
           title,
           description,
-          scheduledStart:
-            scheduledStart.toISOString(),
-          scheduledEnd:
-            scheduledEnd
-              ? scheduledEnd.toISOString()
-              : null,
+
+          scheduledStart: scheduledStart.toISOString(),
+
+          scheduledEnd: scheduledEnd
+            ? scheduledEnd.toISOString()
+            : null,
+
           recordingEnabled,
           chatEnabled,
+
           studentMicrophoneEnabled,
           studentCameraEnabled,
           studentScreenShareEnabled,
+
           studentsCanJoinBeforeLecturer,
           isLocked,
         }),
       ]
     );
 
-    await client.query(
-      'COMMIT'
-    );
-
     /*
-     * Fetch complete updated class including
-     * Program, Unit and counts.
+     * Retrieve the complete updated class using
+     * the same transaction connection.
      */
-    const finalResult =
-      await pool.query<LiveClassRow>(
-        `
-        SELECT
-          llc.id,
-          llc.program_id,
-          llc.unit_id,
-          llc.lecturer_id,
+    const finalResult = await client.query<LiveClassRow>(
+      `
+      SELECT
+        llc.id,
+        llc.program_id,
+        llc.unit_id,
+        llc.lecturer_id,
 
-          lp.name AS program_name,
-          lu.name AS unit_name,
-          lu.code AS unit_code,
+        lp.name AS program_name,
+        lu.name AS unit_name,
+        lu.code AS unit_code,
 
-          usr.name AS lecturer_name,
+        usr.name AS lecturer_name,
 
-          llc.title,
-          llc.description,
+        llc.title,
+        llc.description,
+        llc.room_code,
 
-          llc.room_code,
+        llc.scheduled_start,
+        llc.scheduled_end,
 
-          llc.scheduled_start,
-          llc.scheduled_end,
+        llc.actual_start,
+        llc.actual_end,
 
-          llc.actual_start,
-          llc.actual_end,
+        llc.status,
 
-          llc.status,
+        llc.recording_enabled,
+        llc.chat_enabled,
 
-          llc.recording_enabled,
-          llc.chat_enabled,
+        llc.student_microphone_enabled,
+        llc.student_camera_enabled,
+        llc.student_screen_share_enabled,
 
-          llc.student_microphone_enabled,
-          llc.student_camera_enabled,
-          llc.student_screen_share_enabled,
+        llc.students_can_join_before_lecturer,
 
-          llc.students_can_join_before_lecturer,
+        llc.is_locked,
+        llc.recording_status,
 
-          llc.is_locked,
+        llc.created_at,
+        llc.updated_at,
 
-          llc.recording_status,
+        (
+          SELECT COUNT(*)::integer
+          FROM lms_live_class_participants llcp
+          WHERE llcp.live_class_id = llc.id
+            AND llcp.role = 'student'
+            AND llcp.removed_at IS NULL
+        ) AS participant_count,
 
-          llc.created_at,
-          llc.updated_at,
+        (
+          SELECT COUNT(*)::integer
+          FROM lms_live_class_recordings llcr
+          WHERE llcr.live_class_id = llc.id
+        ) AS recording_count
 
-          (
-            SELECT COUNT(*)::integer
-            FROM lms_live_class_participants llcp
-            WHERE llcp.live_class_id = llc.id
-              AND llcp.role = 'student'
-              AND llcp.removed_at IS NULL
-          ) AS participant_count,
+      FROM lms_live_classes llc
 
-          (
-            SELECT COUNT(*)::integer
-            FROM lms_live_class_recordings llcr
-            WHERE llcr.live_class_id = llc.id
-          ) AS recording_count
+      INNER JOIN lms_programs lp
+        ON lp.id = llc.program_id
 
-        FROM lms_live_classes llc
+      INNER JOIN lms_units lu
+        ON lu.id = llc.unit_id
 
-        INNER JOIN lms_programs lp
-          ON lp.id = llc.program_id
+      INNER JOIN users usr
+        ON usr.id = llc.lecturer_id
 
-        INNER JOIN lms_units lu
-          ON lu.id = llc.unit_id
+      WHERE llc.id = $1
+        AND llc.lecturer_id = $2
 
-        INNER JOIN users usr
-          ON usr.id = llc.lecturer_id
-
-        WHERE llc.id = $1
-          AND llc.lecturer_id = $2
-
-        LIMIT 1
-        `,
-        [
-          classId,
-          lecturerId,
-        ]
-      );
-
-    return NextResponse.json(
-      {
-        success: true,
-        message:
-          'Live class updated successfully.',
-        class:
-          serializeLiveClass(
-            finalResult.rows[0]
-          ),
-      },
-      {
-        status: 200,
-      }
+      LIMIT 1
+      `,
+      [classId, lecturerId]
     );
+
+    if (finalResult.rowCount === 0) {
+      throw new Error(
+        'Updated live class could not be retrieved.'
+      );
+    }
+
+    await client.query('COMMIT');
+    transactionStarted = false;
+
+    return successResponse({
+      success: true,
+      message: 'Live class updated successfully.',
+      class: serializeLiveClass(finalResult.rows[0]),
+    });
   } catch (error) {
-    try {
-      await client.query(
-        'ROLLBACK'
-      );
-    } catch (rollbackError) {
-      console.error(
-        'Live class rollback error:',
-        rollbackError
-      );
+    if (client && transactionStarted) {
+      try {
+        await client.query('ROLLBACK');
+      } catch (rollbackError) {
+        console.error(
+          'Live class update rollback error:',
+          rollbackError
+        );
+      }
+
+      transactionStarted = false;
     }
 
     console.error(
@@ -1616,63 +1194,57 @@ export async function PATCH(
       error
     );
 
-    const databaseError =
-      error as {
-        code?: string;
-        constraint?: string;
-        detail?: string;
-        message?: string;
-      };
+    const databaseError = error as {
+      code?: string;
+      constraint?: string;
+      detail?: string;
+      message?: string;
+    };
 
-    if (
-      databaseError.code ===
-      '23503'
-    ) {
-      return NextResponse.json(
+    if (databaseError.code === '23503') {
+      return errorResponse(
+        'The selected program or unit is not valid.',
+        400,
         {
-          success: false,
-          message:
-            'The selected program or unit is not valid.',
-        },
-        {
-          status: 400,
+          detail: databaseError.detail || null,
         }
       );
     }
 
-    if (
-      databaseError.code ===
-      '23514'
-    ) {
-      return NextResponse.json(
+    if (databaseError.code === '23514') {
+      return errorResponse(
+        'One of the supplied values violates a database rule.',
+        400,
         {
-          success: false,
-          message:
-            'One of the supplied values violates a database rule.',
-          detail:
-            databaseError.constraint ||
-            databaseError.detail ||
-            null,
-        },
-        {
-          status: 400,
+          constraint: databaseError.constraint || null,
+          detail: databaseError.detail || null,
         }
       );
     }
 
-    return NextResponse.json(
+    if (databaseError.code === '42P01') {
+      return errorResponse(
+        'A required database table could not be found. Check the live class database schema.',
+        500
+      );
+    }
+
+    if (databaseError.code === '42703') {
+      return errorResponse(
+        'A required database column could not be found. Check the live class database schema.',
+        500
+      );
+    }
+
+    return errorResponse(
+      'Failed to update the live class.',
+      500,
       {
-        success: false,
-        message:
-          databaseError.message ||
-          'Failed to update the live class.',
-      },
-      {
-        status: 500,
+        detail: databaseError.message || null,
       }
     );
   } finally {
-    client.release();
+    client?.release();
   }
 }
 
@@ -1685,189 +1257,157 @@ export async function DELETE(
   request: NextRequest,
   context: RouteContext
 ) {
-  const client =
-    await pool.connect();
+  let client: PoolClient | null = null;
+
+  let transactionStarted = false;
 
   try {
-    const lecturer =
-      await requireLecturer();
+    const lecturer = await requireLecturer();
 
     if (!lecturer) {
-      return NextResponse.json(
-        {
-          success: false,
-          message:
-            'Lecturer authentication required.',
-        },
-        {
-          status: 401,
-        }
+      return errorResponse(
+        'Lecturer authentication required.',
+        401
       );
     }
 
-    const lecturerId =
-      Number(lecturer.id);
+    const lecturerId = getLecturerId(lecturer);
 
-    if (
-      !Number.isInteger(
-        lecturerId
-      ) ||
-      lecturerId <= 0
-    ) {
-      return NextResponse.json(
-        {
-          success: false,
-          message:
-            'Invalid lecturer session.',
-        },
-        {
-          status: 401,
-        }
+    if (lecturerId === null) {
+      return errorResponse(
+        'Invalid lecturer session.',
+        401
       );
     }
 
-    const classId =
-      getClassId(
-        context.params
-      );
+    const classId = await getClassId(context);
 
     if (classId === null) {
-      return NextResponse.json(
-        {
-          success: false,
-          message:
-            'Invalid live class ID.',
-        },
-        {
-          status: 400,
-        }
+      return errorResponse(
+        'Invalid live class ID.',
+        400
       );
     }
 
-    await client.query(
-      'BEGIN'
-    );
+    client = await pool.connect();
 
-    const existingResult =
-      await client.query(
-        `
-        SELECT
-          id,
-          status,
-          title
-        FROM lms_live_classes
-        WHERE id = $1
-          AND lecturer_id = $2
-        FOR UPDATE
-        `,
-        [
-          classId,
-          lecturerId,
-        ]
-      );
-
-    if (
-      existingResult.rowCount === 0
-    ) {
-      await client.query(
-        'ROLLBACK'
-      );
-
-      return NextResponse.json(
-        {
-          success: false,
-          message:
-            'Live class not found or you are not authorized to cancel it.',
-        },
-        {
-          status: 404,
-        }
-      );
-    }
-
-    const existing =
-      existingResult.rows[0];
-
-    if (
-      existing.status === 'ended'
-    ) {
-      await client.query(
-        'ROLLBACK'
-      );
-
-      return NextResponse.json(
-        {
-          success: false,
-          message:
-            'An ended class cannot be cancelled.',
-        },
-        {
-          status: 400,
-        }
-      );
-    }
-
-    if (
-      existing.status === 'cancelled'
-    ) {
-      await client.query(
-        'ROLLBACK'
-      );
-
-      return NextResponse.json(
-        {
-          success: true,
-          message:
-            'The live class is already cancelled.',
-        },
-        {
-          status: 200,
-        }
-      );
-    }
-
-    if (
-      existing.status === 'live'
-    ) {
-      await client.query(
-        'ROLLBACK'
-      );
-
-      return NextResponse.json(
-        {
-          success: false,
-          message:
-            'A live class cannot be cancelled while it is in progress. End the class first.',
-        },
-        {
-          status: 400,
-        }
-      );
-    }
-
-    const updateResult =
-      await client.query(
-        `
-        UPDATE lms_live_classes
-        SET
-          status = 'cancelled',
-          is_locked = true,
-          updated_at = NOW()
-        WHERE id = $1
-          AND lecturer_id = $2
-        RETURNING
-          id,
-          status,
-          title
-        `,
-        [
-          classId,
-          lecturerId,
-        ]
-      );
+    await client.query('BEGIN');
+    transactionStarted = true;
 
     /*
-     * Log cancellation.
+     * Lock the class before changing its status.
+     */
+    const existingResult = await client.query<{
+      id: number;
+      status: string;
+      title: string;
+    }>(
+      `
+      SELECT
+        id,
+        status,
+        title
+
+      FROM lms_live_classes
+
+      WHERE id = $1
+        AND lecturer_id = $2
+
+      FOR UPDATE
+      `,
+      [classId, lecturerId]
+    );
+
+    if (existingResult.rowCount === 0) {
+      await client.query('ROLLBACK');
+      transactionStarted = false;
+
+      return errorResponse(
+        'Live class not found or you are not authorized to cancel it.',
+        404
+      );
+    }
+
+    const existing = existingResult.rows[0];
+
+    /*
+     * Ended classes cannot be cancelled.
+     */
+    if (existing.status === 'ended') {
+      await client.query('ROLLBACK');
+      transactionStarted = false;
+
+      return errorResponse(
+        'An ended class cannot be cancelled.',
+        400
+      );
+    }
+
+    /*
+     * Avoid duplicate cancellation events.
+     */
+    if (existing.status === 'cancelled') {
+      await client.query('ROLLBACK');
+      transactionStarted = false;
+
+      return successResponse({
+        success: true,
+        message: 'The live class is already cancelled.',
+      });
+    }
+
+    /*
+     * A live class must be ended first.
+     */
+    if (existing.status === 'live') {
+      await client.query('ROLLBACK');
+      transactionStarted = false;
+
+      return errorResponse(
+        'A live class cannot be cancelled while it is in progress. End the class first.',
+        400
+      );
+    }
+
+    /*
+     * Cancel the class.
+     */
+    const updateResult = await client.query<{
+      id: number;
+      status: string;
+      title: string;
+    }>(
+      `
+      UPDATE lms_live_classes
+
+      SET
+        status = 'cancelled',
+        is_locked = true,
+        updated_at = NOW()
+
+      WHERE id = $1
+        AND lecturer_id = $2
+
+      RETURNING
+        id,
+        status,
+        title
+      `,
+      [classId, lecturerId]
+    );
+
+    if (updateResult.rowCount === 0) {
+      await client.query('ROLLBACK');
+      transactionStarted = false;
+
+      return errorResponse(
+        'The live class could not be cancelled.',
+        404
+      );
+    }
+
+    /*
+     * Record cancellation event.
      */
     await client.query(
       `
@@ -1877,6 +1417,7 @@ export async function DELETE(
         event_type,
         event_data
       )
+
       VALUES (
         $1,
         $2,
@@ -1889,45 +1430,37 @@ export async function DELETE(
         lecturerId,
         'class_cancelled',
         JSON.stringify({
-          title:
-            existing.title,
+          title: existing.title,
         }),
       ]
     );
 
-    await client.query(
-      'COMMIT'
-    );
+    await client.query('COMMIT');
+    transactionStarted = false;
 
-    return NextResponse.json(
-      {
-        success: true,
-        message:
-          'Live class cancelled successfully.',
-        class: {
-          id: Number(
-            updateResult.rows[0].id
-          ),
-          title:
-            updateResult.rows[0].title,
-          status:
-            updateResult.rows[0].status,
-        },
+    const cancelledClass = updateResult.rows[0];
+
+    return successResponse({
+      success: true,
+      message: 'Live class cancelled successfully.',
+      class: {
+        id: Number(cancelledClass.id),
+        title: cancelledClass.title,
+        status: cancelledClass.status,
       },
-      {
-        status: 200,
-      }
-    );
+    });
   } catch (error) {
-    try {
-      await client.query(
-        'ROLLBACK'
-      );
-    } catch (rollbackError) {
-      console.error(
-        'Live class cancellation rollback error:',
-        rollbackError
-      );
+    if (client && transactionStarted) {
+      try {
+        await client.query('ROLLBACK');
+      } catch (rollbackError) {
+        console.error(
+          'Live class cancellation rollback error:',
+          rollbackError
+        );
+      }
+
+      transactionStarted = false;
     }
 
     console.error(
@@ -1935,17 +1468,23 @@ export async function DELETE(
       error
     );
 
-    return NextResponse.json(
-      {
-        success: false,
-        message:
-          'Failed to cancel the live class.',
-      },
-      {
-        status: 500,
-      }
+    const databaseError = error as {
+      code?: string;
+      message?: string;
+    };
+
+    if (databaseError.code === '23503') {
+      return errorResponse(
+        'The live class cannot be cancelled because related records prevent the operation.',
+        400
+      );
+    }
+
+    return errorResponse(
+      'Failed to cancel the live class.',
+      500
     );
   } finally {
-    client.release();
+    client?.release();
   }
 }
