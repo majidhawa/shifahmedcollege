@@ -1,3 +1,4 @@
+
 import { NextResponse } from "next/server";
 
 import pool from "@/lib/db";
@@ -8,533 +9,684 @@ export const dynamic = "force-dynamic";
 export const revalidate = 0;
 
 /* =========================================================
-TYPES
+   TYPES
 ========================================================= */
 
 type AnnouncementRow = {
-id: number;
-title: string;
-message: string;
-audience: string;
-priority: string;
-status: string;
-publish_at: string | Date | null;
-expires_at: string | Date | null;
-is_pinned: boolean;
-created_at: string | Date | null;
-updated_at: string | Date | null;
-created_by: number | null;
-created_by_name: string | null;
-program_id: number | null;
-program_name: string | null;
-unit_id: number | null;
-unit_name: string | null;
+  id: number | string;
+  title: string;
+  message: string;
+  audience: string;
+  priority: string;
+  status: string;
+
+  publish_at: string | Date | null;
+  expires_at: string | Date | null;
+
+  is_pinned: boolean;
+
+  created_at: string | Date | null;
+  updated_at: string | Date | null;
+
+  created_by: number | string | null;
+  created_by_name: string | null;
+
+  program_id: number | string | null;
+  program_name: string | null;
+
+  unit_id: number | string | null;
+  unit_name: string | null;
 };
 
 type CountRow = {
-count: string | number;
+  count: string | number;
+};
+
+type StatisticsRow = {
+  total: string | number;
+  pinned: string | number;
+  urgent: string | number;
 };
 
 /* =========================================================
-HELPERS
+   HELPERS
 ========================================================= */
 
 function toISOStringOrNull(
-value: string | Date | null | undefined
+  value: string | Date | null | undefined
 ): string | null {
-if (value === null || value === undefined) {
-return null;
-}
+  if (value === null || value === undefined) {
+    return null;
+  }
 
-const date = new Date(String(value));
+  const date = new Date(value);
 
-if (Number.isNaN(date.getTime())) {
-return null;
-}
+  if (Number.isNaN(date.getTime())) {
+    return null;
+  }
 
-return date.toISOString();
+  return date.toISOString();
 }
 
 function parsePositiveInteger(
-value: string | null,
-fallback: number
+  value: string | null,
+  fallback: number
 ): number {
-if (!value) {
-return fallback;
+  if (!value) {
+    return fallback;
+  }
+
+  const parsed = Number(value);
+
+  if (
+    !Number.isSafeInteger(parsed) ||
+    parsed <= 0
+  ) {
+    return fallback;
+  }
+
+  return parsed;
 }
 
-const parsed = Number(value);
-
-if (!Number.isInteger(parsed) || parsed <= 0) {
-return fallback;
+function cleanSearch(
+  value: string | null
+): string {
+  return value?.trim() ?? "";
 }
 
-return parsed;
-}
+function safeNumber(
+  value: number | string | null
+): number | null {
+  if (value === null) {
+    return null;
+  }
 
-function cleanSearch(value: string | null): string {
-return value?.trim() ?? "";
+  const parsed = Number(value);
+
+  return Number.isSafeInteger(parsed)
+    ? parsed
+    : null;
 }
 
 /* =========================================================
-STUDENT ANNOUNCEMENT TARGETING
+   STUDENT ANNOUNCEMENT TARGETING
+
+   GLOBAL ANNOUNCEMENT:
+     program_id IS NULL
+     unit_id IS NULL
+
+   PROGRAM ANNOUNCEMENT:
+     Active student enrollment must match program.
+
+   UNIT ANNOUNCEMENT:
+     Active enrollment must have access to the unit.
+
+   UNIT + PROGRAM:
+     Enrollment program must also match announcement
+     program.
+
+   DATABASE TYPES:
+
+     announcements.program_id = BIGINT
+     announcements.unit_id = BIGINT
+
+     enrollments.program_id = INTEGER
+     enrollments.application_id = INTEGER
+
+     lms_student_can_access_unit(
+       INTEGER,
+       INTEGER,
+       INTEGER
+     )
+
+   IMPORTANT:
+     BIGINT values are range-checked before casting.
 ========================================================= */
 
-/*
-An announcement belongs to a student when:
+const ANNOUNCEMENT_TARGETING_SQL = `
+(
+  /* -------------------------------------------------------
+     GLOBAL ANNOUNCEMENTS
+  ------------------------------------------------------- */
 
-1. It is global:
-   program_id IS NULL
-   unit_id IS NULL
+  (
+    a.program_id IS NULL
+    AND a.unit_id IS NULL
+  )
 
-2. It targets the student's active program:
-   program_id IS NOT NULL
-   unit_id IS NULL
-   active enrollment matches program
+  OR
 
-3. It targets a unit:
-   unit_id IS NOT NULL
-   active unit enrollment matches
-   and, where supplied, program also matches.
+  /* -------------------------------------------------------
+     PROGRAM ANNOUNCEMENTS
+  ------------------------------------------------------- */
 
-IMPORTANT:
-The application ID comes from the authenticated
-student session and is NEVER supplied by the client.
-*/
+  (
+    a.program_id IS NOT NULL
+    AND a.unit_id IS NULL
 
-const ANNOUNCEMENT_TARGETING_SQL = `  (
-    (
+    AND a.program_id BETWEEN 1 AND 2147483647
+
+    AND EXISTS (
+      SELECT 1
+      FROM lms_enrollments le
+
+      WHERE le.application_id = $1
+        AND le.enrollment_status = 'active'
+
+        AND le.program_id = a.program_id::integer
+    )
+  )
+
+  OR
+
+  /* -------------------------------------------------------
+     UNIT ANNOUNCEMENTS
+  ------------------------------------------------------- */
+
+  (
+    a.unit_id IS NOT NULL
+
+    AND a.unit_id BETWEEN 1 AND 2147483647
+
+    AND (
       a.program_id IS NULL
-      AND a.unit_id IS NULL
+      OR a.program_id BETWEEN 1 AND 2147483647
     )
-    OR
-    (
-      a.program_id IS NOT NULL
-      AND a.unit_id IS NULL
-      AND EXISTS (
-        SELECT 1
-        FROM lms_enrollments le
-        WHERE le.application_id = $1
-          AND le.enrollment_status = 'active'
-          AND le.program_id = a.program_id
-      )
+
+    AND EXISTS (
+      SELECT 1
+      FROM lms_enrollments le
+
+      WHERE le.application_id = $1
+        AND le.enrollment_status = 'active'
+
+        /* Match the selected program when supplied. */
+
+        AND (
+          a.program_id IS NULL
+          OR le.program_id = a.program_id::integer
+        )
+
+        /* Check student access to the selected unit. */
+
+        AND public.lms_student_can_access_unit(
+          le.application_id,
+          le.program_id,
+          a.unit_id::integer
+        )
     )
-    OR
-    (
-      a.unit_id IS NOT NULL
-      AND EXISTS (
-        SELECT 1
-        FROM lms_enrollments le
-        WHERE le.application_id = $1
-          AND le.enrollment_status = 'active'
-          AND public.lms_student_can_access_unit(le.application_id, le.program_id, a.unit_id)
-      )
-    )
-  )`;
+  )
+)
+`;
 
 /* =========================================================
-GET STUDENT ANNOUNCEMENTS
+   GET STUDENT ANNOUNCEMENTS
+
+   GET /api/student/announcements
+
+   Supported query parameters:
+
+     ?limit=50
+     ?search=german
+     ?priority=urgent
+     ?priority=high
+     ?priority=normal
+     ?priority=low
+     ?priority=all
+     ?pinned=true
+     ?pinned=false
+     ?pinned=all
 ========================================================= */
 
 export async function GET(request: Request) {
-try {
-/* =======================================================
-AUTHENTICATION
-======================================================= */
+  try {
+    /* =====================================================
+       AUTHENTICATION
+    ===================================================== */
 
-const session = await getStudentSession();
+    const session = await getStudentSession();
 
-if (!session) {
-  return NextResponse.json(
-    {
-      success: false,
-      message: "Student authentication required.",
-    },
-    { status: 401 }
-  );
-}
+    if (!session) {
+      return NextResponse.json(
+        {
+          success: false,
+          message: "Student authentication required.",
+        },
+        { status: 401 }
+      );
+    }
 
-const applicationId = Number(session.applicationId);
+    const applicationId = Number(
+      session.applicationId
+    );
 
-if (
-  !Number.isInteger(applicationId) ||
-  applicationId <= 0
-) {
-  return NextResponse.json(
-    {
-      success: false,
-      message: "Invalid student session.",
-    },
-    { status: 401 }
-  );
-}
+    if (
+      !Number.isSafeInteger(applicationId) ||
+      applicationId <= 0
+    ) {
+      return NextResponse.json(
+        {
+          success: false,
+          message: "Invalid student session.",
+        },
+        { status: 401 }
+      );
+    }
 
-/* =======================================================
-   QUERY PARAMETERS
-======================================================= */
+    /* =====================================================
+       QUERY PARAMETERS
+    ===================================================== */
 
-const { searchParams } = new URL(request.url);
+    const { searchParams } = new URL(request.url);
 
-const search = cleanSearch(
-  searchParams.get("search")
-);
+    const search = cleanSearch(
+      searchParams.get("search")
+    );
 
-const priority =
-  searchParams.get("priority")?.trim().toLowerCase() ||
-  "all";
+    const priority =
+      searchParams.get("priority")
+        ?.trim()
+        .toLowerCase() || "all";
 
-const pinned =
-  searchParams.get("pinned")?.trim().toLowerCase() ||
-  "all";
+    const pinned =
+      searchParams.get("pinned")
+        ?.trim()
+        .toLowerCase() || "all";
 
-const limit = Math.min(
-  parsePositiveInteger(
-    searchParams.get("limit"),
-    50
-  ),
-  100
-);
+    const limit = Math.min(
+      parsePositiveInteger(
+        searchParams.get("limit"),
+        50
+      ),
+      100
+    );
 
-/* =======================================================
-   VALIDATE PRIORITY
-======================================================= */
+    /* =====================================================
+       VALIDATE PRIORITY
+    ===================================================== */
 
-const allowedPriorities = new Set([
-  "low",
-  "normal",
-  "high",
-  "urgent",
-]);
+    const allowedPriorities = new Set([
+      "low",
+      "normal",
+      "high",
+      "urgent",
+    ]);
 
-if (
-  priority !== "all" &&
-  !allowedPriorities.has(priority)
-) {
-  return NextResponse.json(
-    {
-      success: false,
-      message: "Invalid priority filter.",
-    },
-    { status: 400 }
-  );
-}
+    if (
+      priority !== "all" &&
+      !allowedPriorities.has(priority)
+    ) {
+      return NextResponse.json(
+        {
+          success: false,
+          message: "Invalid priority filter.",
+        },
+        { status: 400 }
+      );
+    }
 
-/* =======================================================
-   BASE CONDITIONS
-======================================================= */
+    /* =====================================================
+       VALIDATE PINNED FILTER
+    ===================================================== */
 
-const values: Array<string | number> = [
-  applicationId,
-];
+    if (
+      !["all", "true", "false"].includes(pinned)
+    ) {
+      return NextResponse.json(
+        {
+          success: false,
+          message: "Invalid pinned filter.",
+        },
+        { status: 400 }
+      );
+    }
 
-let parameterIndex = 2;
+    /* =====================================================
+       BASE CONDITIONS
+    ===================================================== */
 
-const conditions: string[] = [
-  `a.status = 'published'`,
-  `a.audience IN ('students', 'all')`,
-  `a.publish_at <= CURRENT_TIMESTAMP`,
-  `
-    (
-      a.expires_at IS NULL
-      OR a.expires_at > CURRENT_TIMESTAMP
-    )
-  `,
-  ANNOUNCEMENT_TARGETING_SQL,
-];
+    const values: Array<string | number> = [
+      applicationId,
+    ];
 
-/* =======================================================
-   SEARCH
-======================================================= */
+    let parameterIndex = 2;
 
-if (search) {
-  values.push(`%${search}%`);
+    const conditions: string[] = [
+      `a.status = 'published'`,
 
-  conditions.push(`
-    (
-      a.title ILIKE $${parameterIndex}
-      OR a.message ILIKE $${parameterIndex}
-    )
-  `);
+      `a.audience IN ('students', 'all')`,
 
-  parameterIndex += 1;
-}
+      `
+        (
+          a.publish_at IS NULL
+          OR a.publish_at <= CURRENT_TIMESTAMP
+        )
+      `,
 
-/* =======================================================
-   PRIORITY
-======================================================= */
-
-if (priority !== "all") {
-  values.push(priority);
-
-  conditions.push(
-    `LOWER(a.priority) = LOWER($${parameterIndex})`
-  );
-
-  parameterIndex += 1;
-}
-
-/* =======================================================
-   PINNED
-======================================================= */
-
-if (pinned === "true") {
-  conditions.push(`a.is_pinned = TRUE`);
-}
-
-if (pinned === "false") {
-  conditions.push(`a.is_pinned = FALSE`);
-}
-
-/* =======================================================
-   LIMIT
-======================================================= */
-
-values.push(limit);
-
-const limitParameter = parameterIndex;
-
-/* =======================================================
-   GET ANNOUNCEMENTS
-======================================================= */
-
-const result =
-  await pool.query<AnnouncementRow>(
-    `
-      SELECT
-        a.id,
-        a.title,
-        a.message,
-        a.audience,
-        a.priority,
-        a.status,
-
-        a.publish_at,
-        a.expires_at,
-
-        a.is_pinned,
-
-        a.created_at,
-        a.updated_at,
-
-        a.created_by,
-
-        creator.name AS created_by_name,
-
-        a.program_id,
-        p.name AS program_name,
-
-        a.unit_id,
-        u.name AS unit_name
-
-      FROM lms_announcements a
-
-      LEFT JOIN users creator
-        ON creator.id = a.created_by
-
-      LEFT JOIN lms_programs p
-        ON p.id = a.program_id
-
-      LEFT JOIN lms_units u
-        ON u.id = a.unit_id
-
-      WHERE ${conditions.join("\nAND ")}
-
-      ORDER BY
-        a.is_pinned DESC,
-        CASE a.priority
-          WHEN 'urgent' THEN 1
-          WHEN 'high' THEN 2
-          WHEN 'normal' THEN 3
-          WHEN 'low' THEN 4
-          ELSE 5
-        END,
-        a.publish_at DESC,
-        a.id DESC
-
-      LIMIT $${limitParameter}
-    `,
-    values
-  );
-
-/* =======================================================
-   TOTAL COUNT
-======================================================= */
-
-const countValues = values.slice(
-  0,
-  values.length - 1
-);
-
-const countResult =
-  await pool.query<CountRow>(
-    `
-      SELECT COUNT(*)::int AS count
-
-      FROM lms_announcements a
-
-      WHERE ${conditions.join("\nAND ")}
-    `,
-    countValues
-  );
-
-/* =======================================================
-   STATISTICS
-======================================================= */
-
-const statisticsResult =
-  await pool.query<{
-    total: string | number;
-    pinned: string | number;
-    urgent: string | number;
-  }>(
-    `
-      SELECT
-        COUNT(*)::int AS total,
-
-        COUNT(*) FILTER (
-          WHERE a.is_pinned = TRUE
-        )::int AS pinned,
-
-        COUNT(*) FILTER (
-          WHERE a.priority = 'urgent'
-        )::int AS urgent
-
-      FROM lms_announcements a
-
-      WHERE
-        a.status = 'published'
-        AND a.audience IN ('students', 'all')
-        AND a.publish_at <= CURRENT_TIMESTAMP
-        AND (
+      `
+        (
           a.expires_at IS NULL
           OR a.expires_at > CURRENT_TIMESTAMP
         )
-        AND ${ANNOUNCEMENT_TARGETING_SQL}
-    `,
-    [applicationId]
-  );
+      `,
 
-/* =======================================================
-   SERIALIZE
-======================================================= */
+      ANNOUNCEMENT_TARGETING_SQL,
+    ];
 
-const announcements = result.rows.map(
-  (row) => ({
-    id: Number(row.id),
+    /* =====================================================
+       SEARCH
+    ===================================================== */
 
-    title: row.title,
+    if (search) {
+      values.push(`%${search}%`);
 
-    message: row.message,
+      conditions.push(`
+        (
+          a.title ILIKE $${parameterIndex}
+          OR a.message ILIKE $${parameterIndex}
+        )
+      `);
 
-    audience: row.audience,
+      parameterIndex += 1;
+    }
 
-    priority: row.priority,
+    /* =====================================================
+       PRIORITY FILTER
+    ===================================================== */
 
-    status: row.status,
+    if (priority !== "all") {
+      values.push(priority);
 
-    publish_at:
-      toISOStringOrNull(
-        row.publish_at
-      ),
+      conditions.push(
+        `LOWER(a.priority) = LOWER($${parameterIndex})`
+      );
 
-    expires_at:
-      toISOStringOrNull(
-        row.expires_at
-      ),
+      parameterIndex += 1;
+    }
 
-    is_pinned:
-      Boolean(row.is_pinned),
+    /* =====================================================
+       PINNED FILTER
+    ===================================================== */
 
-    created_at:
-      toISOStringOrNull(
-        row.created_at
-      ),
+    if (pinned === "true") {
+      conditions.push(
+        `a.is_pinned = TRUE`
+      );
+    }
 
-    updated_at:
-      toISOStringOrNull(
-        row.updated_at
-      ),
+    if (pinned === "false") {
+      conditions.push(
+        `a.is_pinned = FALSE`
+      );
+    }
 
-    created_by:
-      row.created_by === null
-        ? null
-        : Number(row.created_by),
+    /* =====================================================
+       LIMIT
+    ===================================================== */
 
-    created_by_name:
-      row.created_by_name ?? null,
+    values.push(limit);
 
-    program_id:
-      row.program_id === null
-        ? null
-        : Number(row.program_id),
+    const limitParameter = parameterIndex;
 
-    program_name:
-      row.program_name ?? null,
+    /* =====================================================
+       COMBINED WHERE CLAUSE
+    ===================================================== */
 
-    unit_id:
-      row.unit_id === null
-        ? null
-        : Number(row.unit_id),
+    const whereClause = conditions.join("\nAND ");
 
-    unit_name:
-      row.unit_name ?? null,
-  })
-);
+    /* =====================================================
+       GET ANNOUNCEMENTS
+    ===================================================== */
 
-const statistics =
-  statisticsResult.rows[0];
+    const result =
+      await pool.query<AnnouncementRow>(
+        `
+        SELECT
+          a.id,
+          a.title,
+          a.message,
+          a.audience,
+          a.priority,
+          a.status,
 
-return NextResponse.json(
-  {
-    success: true,
+          a.publish_at,
+          a.expires_at,
 
-    announcements,
+          a.is_pinned,
 
-    totalCount:
-      Number(
-        countResult.rows[0]?.count ?? 0
-      ),
+          a.created_at,
+          a.updated_at,
 
-    statistics: {
-      total:
-        Number(
-          statistics?.total ?? 0
+          a.created_by,
+
+          creator.name AS created_by_name,
+
+          a.program_id,
+          p.name AS program_name,
+
+          a.unit_id,
+          u.name AS unit_name
+
+        FROM lms_announcements a
+
+        LEFT JOIN users creator
+          ON creator.id = a.created_by
+
+        LEFT JOIN lms_programs p
+          ON p.id = a.program_id
+
+        LEFT JOIN lms_units u
+          ON u.id = a.unit_id
+
+        WHERE ${whereClause}
+
+        ORDER BY
+          a.is_pinned DESC,
+
+          CASE LOWER(a.priority)
+            WHEN 'urgent' THEN 1
+            WHEN 'high' THEN 2
+            WHEN 'normal' THEN 3
+            WHEN 'low' THEN 4
+            ELSE 5
+          END,
+
+          a.publish_at DESC NULLS LAST,
+
+          a.id DESC
+
+        LIMIT $${limitParameter}
+        `,
+        values
+      );
+
+    /* =====================================================
+       TOTAL COUNT
+    ===================================================== */
+
+    const countValues = values.slice(0, -1);
+
+    const countResult =
+      await pool.query<CountRow>(
+        `
+        SELECT
+          COUNT(*)::int AS count
+
+        FROM lms_announcements a
+
+        WHERE ${whereClause}
+        `,
+        countValues
+      );
+
+    /* =====================================================
+       STATISTICS
+
+       Statistics are based on all announcements available
+       to the student, independent of search, priority,
+       pinned and limit filters.
+    ===================================================== */
+
+    const statisticsResult =
+      await pool.query<StatisticsRow>(
+        `
+        SELECT
+          COUNT(*)::int AS total,
+
+          COUNT(*) FILTER (
+            WHERE a.is_pinned = TRUE
+          )::int AS pinned,
+
+          COUNT(*) FILTER (
+            WHERE LOWER(a.priority) = 'urgent'
+          )::int AS urgent
+
+        FROM lms_announcements a
+
+        WHERE
+          a.status = 'published'
+
+          AND a.audience IN ('students', 'all')
+
+          AND (
+            a.publish_at IS NULL
+            OR a.publish_at <= CURRENT_TIMESTAMP
+          )
+
+          AND (
+            a.expires_at IS NULL
+            OR a.expires_at > CURRENT_TIMESTAMP
+          )
+
+          AND ${ANNOUNCEMENT_TARGETING_SQL}
+        `,
+        [applicationId]
+      );
+
+    /* =====================================================
+       SERIALIZE ANNOUNCEMENTS
+    ===================================================== */
+
+    const announcements = result.rows.map(
+      (row) => ({
+        id: Number(row.id),
+
+        title: row.title,
+
+        message: row.message,
+
+        audience: row.audience,
+
+        priority: row.priority,
+
+        status: row.status,
+
+        publish_at: toISOStringOrNull(
+          row.publish_at
         ),
 
-      pinned:
-        Number(
-          statistics?.pinned ?? 0
+        expires_at: toISOStringOrNull(
+          row.expires_at
         ),
 
-      urgent:
-        Number(
-          statistics?.urgent ?? 0
+        is_pinned: Boolean(
+          row.is_pinned
         ),
-    },
-  },
-  {
-    status: 200,
-    headers: {
-      "Cache-Control":
-        "private, no-store, max-age=0",
-    },
+
+        created_at: toISOStringOrNull(
+          row.created_at
+        ),
+
+        updated_at: toISOStringOrNull(
+          row.updated_at
+        ),
+
+        created_by: safeNumber(
+          row.created_by
+        ),
+
+        created_by_name:
+          row.created_by_name ?? null,
+
+        program_id: safeNumber(
+          row.program_id
+        ),
+
+        program_name:
+          row.program_name ?? null,
+
+        unit_id: safeNumber(
+          row.unit_id
+        ),
+
+        unit_name:
+          row.unit_name ?? null,
+      })
+    );
+
+    /* =====================================================
+       SERIALIZE STATISTICS
+    ===================================================== */
+
+    const statistics =
+      statisticsResult.rows[0];
+
+    /* =====================================================
+       RESPONSE
+    ===================================================== */
+
+    return NextResponse.json(
+      {
+        success: true,
+
+        announcements,
+
+        totalCount: Number(
+          countResult.rows[0]?.count ?? 0
+        ),
+
+        statistics: {
+          total: Number(
+            statistics?.total ?? 0
+          ),
+
+          pinned: Number(
+            statistics?.pinned ?? 0
+          ),
+
+          urgent: Number(
+            statistics?.urgent ?? 0
+          ),
+        },
+      },
+      {
+        status: 200,
+
+        headers: {
+          "Cache-Control":
+            "private, no-store, max-age=0",
+        },
+      }
+    );
+
+  } catch (error) {
+    /* =====================================================
+       ERROR HANDLING
+    ===================================================== */
+
+    console.error(
+      "STUDENT ANNOUNCEMENTS GET ERROR:",
+      error
+    );
+
+    return NextResponse.json(
+      {
+        success: false,
+
+        message:
+          "Unable to load student announcements.",
+      },
+      { status: 500 }
+    );
   }
-);
-
-} catch (error) {
-console.error(
-"STUDENT ANNOUNCEMENTS GET ERROR:",
-error
-);
-
-return NextResponse.json(
-  {
-    success: false,
-    message:
-      "Unable to load student announcements.",
-  },
-  { status: 500 }
-);
-
-}
 }

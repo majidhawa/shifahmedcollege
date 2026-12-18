@@ -1,3 +1,4 @@
+
 import { NextResponse } from 'next/server';
 import pool from '@/lib/db';
 import { getStudentSession } from '@/lib/student-auth';
@@ -58,8 +59,7 @@ function nullableString(
     return null;
   }
 
-  const valueString =
-    String(value).trim();
+  const valueString = String(value).trim();
 
   return valueString.length > 0
     ? valueString
@@ -72,7 +72,7 @@ function parsePositiveId(
   const id = Number(value);
 
   if (
-    !Number.isInteger(id) ||
+    !Number.isSafeInteger(id) ||
     id <= 0
   ) {
     return null;
@@ -89,14 +89,19 @@ function parsePositiveId(
      unit_id IS NULL
 
    Program:
-     active enrollment in the announcement program
+     Active enrollment in announcement program
 
    Unit:
-     active unit enrollment
+     Active unit enrollment
 
    Unit + Program:
-     active unit enrollment must also belong
-     to the selected program.
+     Unit access must belong to selected program.
+
+   IMPORTANT:
+     announcements.unit_id is BIGINT.
+     lms_student_can_access_unit() expects INTEGER.
+
+     Therefore, cast a.unit_id to INTEGER.
 ========================================================= */
 
 const ANNOUNCEMENT_TARGETING_SQL = `
@@ -115,9 +120,10 @@ const ANNOUNCEMENT_TARGETING_SQL = `
     AND EXISTS (
       SELECT 1
       FROM lms_enrollments le
+
       WHERE le.application_id = $1
         AND le.enrollment_status = 'active'
-        AND le.program_id = a.program_id
+        AND le.program_id = a.program_id::integer
     )
   )
 
@@ -126,12 +132,25 @@ const ANNOUNCEMENT_TARGETING_SQL = `
   (
     a.unit_id IS NOT NULL
 
+    AND a.unit_id BETWEEN 1 AND 2147483647
+
     AND EXISTS (
       SELECT 1
       FROM lms_enrollments le
+
       WHERE le.application_id = $1
         AND le.enrollment_status = 'active'
-        AND public.lms_student_can_access_unit(le.application_id, le.program_id, a.unit_id)
+
+        AND (
+          a.program_id IS NULL
+          OR le.program_id = a.program_id::integer
+        )
+
+        AND public.lms_student_can_access_unit(
+          le.application_id,
+          le.program_id,
+          a.unit_id::integer
+        )
     )
   )
 )
@@ -140,8 +159,8 @@ const ANNOUNCEMENT_TARGETING_SQL = `
 /* =========================================================
    SYNCHRONIZE PUBLISHED ANNOUNCEMENTS
 
-   This ensures that published student-facing
-   announcements exist in lms_student_notifications.
+   Ensures published student-facing announcements
+   exist in lms_student_notifications.
 
    Existing read state is preserved.
 ========================================================= */
@@ -149,6 +168,11 @@ const ANNOUNCEMENT_TARGETING_SQL = `
 async function syncStudentAnnouncementNotifications(
   applicationId: number
 ): Promise<void> {
+
+  /* -------------------------------------------------------
+     INSERT NEW ANNOUNCEMENT NOTIFICATIONS
+  ------------------------------------------------------- */
+
   await pool.query(
     `
     INSERT INTO lms_student_notifications (
@@ -210,11 +234,9 @@ async function syncStudentAnnouncementNotifications(
   );
 
   /* -------------------------------------------------------
-     UPDATE ANNOUNCEMENT CONTENT
+     UPDATE EXISTING ANNOUNCEMENT CONTENT
 
-     If an administrator edits an announcement after it has
-     already been synchronized, update the notification
-     content without changing its read state.
+     Preserve is_read and read_at.
   ------------------------------------------------------- */
 
   await pool.query(
@@ -256,17 +278,16 @@ async function syncStudentAnnouncementNotifications(
   );
 
   /* -------------------------------------------------------
-     REMOVE ANNOUNCEMENT NOTIFICATIONS THAT ARE NO LONGER
-     TARGETED TO THE STUDENT.
+     REMOVE ANNOUNCEMENTS NO LONGER TARGETED
 
-     This covers:
-       - archived announcements
-       - unpublished announcements
-       - expired announcements
-       - changed audience
-       - changed program
-       - changed unit
-       - student no longer enrolled
+     Covers:
+       - Archived announcements
+       - Unpublished announcements
+       - Expired announcements
+       - Changed audience
+       - Changed program
+       - Changed unit
+       - Student no longer enrolled
   ------------------------------------------------------- */
 
   await pool.query(
@@ -319,16 +340,14 @@ async function syncStudentAnnouncementNotifications(
    ?search=german
 ========================================================= */
 
-export async function GET(
-  request: Request
-) {
+export async function GET(request: Request) {
   try {
+
     /* -------------------------------------------------------
        AUTHENTICATE STUDENT
     ------------------------------------------------------- */
 
-    const session =
-      await getStudentSession();
+    const session = await getStudentSession();
 
     if (!session) {
       return NextResponse.json(
@@ -345,23 +364,20 @@ export async function GET(
     );
 
     if (
-      !Number.isInteger(
-        applicationId
-      ) ||
+      !Number.isSafeInteger(applicationId) ||
       applicationId <= 0
     ) {
       return NextResponse.json(
         {
           success: false,
-          message:
-            'Invalid student session.',
+          message: 'Invalid student session.',
         },
         { status: 401 }
       );
     }
 
     /* -------------------------------------------------------
-       SYNCHRONIZE ANNOUNCEMENTS FIRST
+       SYNCHRONIZE ANNOUNCEMENTS
     ------------------------------------------------------- */
 
     await syncStudentAnnouncementNotifications(
@@ -372,30 +388,25 @@ export async function GET(
        QUERY PARAMETERS
     ------------------------------------------------------- */
 
-    const { searchParams } =
-      new URL(request.url);
+    const { searchParams } = new URL(request.url);
 
     const type = nullableString(
       searchParams.get('type')
     );
 
     const unreadOnly =
-      searchParams.get('unread') ===
-      'true';
+      searchParams.get('unread') === 'true';
 
     const search = nullableString(
       searchParams.get('search')
     );
 
     const limitRaw = Number(
-      searchParams.get('limit') ??
-        50
+      searchParams.get('limit') ?? 50
     );
 
     const limit =
-      Number.isInteger(
-        limitRaw
-      ) &&
+      Number.isInteger(limitRaw) &&
       limitRaw > 0 &&
       limitRaw <= 100
         ? limitRaw
@@ -417,16 +428,10 @@ export async function GET(
        FILTER BY TYPE
     ------------------------------------------------------- */
 
-    if (
-      type &&
-      type !== 'all'
-    ) {
-      const normalizedType =
-        normalizeType(type);
+    if (type && type.toLowerCase() !== 'all') {
+      const normalizedType = normalizeType(type);
 
-      values.push(
-        normalizedType
-      );
+      values.push(normalizedType);
 
       conditions.push(
         `n.type = $${values.length}`
@@ -448,9 +453,7 @@ export async function GET(
     ------------------------------------------------------- */
 
     if (search) {
-      values.push(
-        `%${search}%`
-      );
+      values.push(`%${search}%`);
 
       conditions.push(`
         (
@@ -467,94 +470,97 @@ export async function GET(
 
     values.push(limit);
 
-    const result =
-      await pool.query(
-        `
-        SELECT
-          n.id,
-          n.application_id,
-          n.announcement_id,
+    /* -------------------------------------------------------
+       FETCH NOTIFICATIONS
+    ------------------------------------------------------- */
 
-          n.title,
-          n.message,
-          n.type,
-          n.link,
+    const result = await pool.query(
+      `
+      SELECT
+        n.id,
+        n.application_id,
+        n.announcement_id,
 
-          n.is_read,
-          n.created_by,
-          n.created_at,
-          n.read_at,
+        n.title,
+        n.message,
+        n.type,
+        n.link,
 
-          creator.name AS created_by_name,
-          creator.email AS created_by_email
+        n.is_read,
+        n.created_by,
+        n.created_at,
+        n.read_at,
 
-        FROM lms_student_notifications n
+        creator.name AS created_by_name,
+        creator.email AS created_by_email
 
-        LEFT JOIN users creator
-          ON creator.id = n.created_by
+      FROM lms_student_notifications n
 
-        WHERE ${conditions.join(
-          ' AND '
-        )}
+      LEFT JOIN users creator
+        ON creator.id = n.created_by
 
-        ORDER BY
-          n.created_at DESC,
-          n.id DESC
+      WHERE ${conditions.join(' AND ')}
 
-        LIMIT $${values.length}
-        `,
-        values
-      );
+      ORDER BY
+        n.created_at DESC,
+        n.id DESC
+
+      LIMIT $${values.length}
+      `,
+      values
+    );
 
     /* -------------------------------------------------------
        UNREAD COUNT
     ------------------------------------------------------- */
 
-    const unreadResult =
-      await pool.query(
-        `
-        SELECT
-          COUNT(*)::int AS count
+    const unreadResult = await pool.query(
+      `
+      SELECT
+        COUNT(*)::int AS count
 
-        FROM lms_student_notifications
+      FROM lms_student_notifications
 
-        WHERE application_id = $1
-          AND is_read = FALSE
-        `,
-        [applicationId]
-      );
+      WHERE application_id = $1
+        AND is_read = FALSE
+      `,
+      [applicationId]
+    );
 
     /* -------------------------------------------------------
        TOTAL COUNT
     ------------------------------------------------------- */
 
-    const totalResult =
-      await pool.query(
-        `
-        SELECT
-          COUNT(*)::int AS count
+    const totalResult = await pool.query(
+      `
+      SELECT
+        COUNT(*)::int AS count
 
-        FROM lms_student_notifications
+      FROM lms_student_notifications
 
-        WHERE application_id = $1
-        `,
-        [applicationId]
-      );
+      WHERE application_id = $1
+      `,
+      [applicationId]
+    );
+
+    /* -------------------------------------------------------
+       RESPONSE
+    ------------------------------------------------------- */
 
     return NextResponse.json({
       success: true,
-      notifications:
-        result.rows,
+
+      notifications: result.rows,
 
       unreadCount:
-        unreadResult.rows[0]
-          ?.count ?? 0,
+        unreadResult.rows[0]?.count ?? 0,
 
       totalCount:
-        totalResult.rows[0]
-          ?.count ?? 0,
+        totalResult.rows[0]?.count ?? 0,
     });
+
   } catch (error) {
+
     console.error(
       'Student Notifications GET error:',
       error
@@ -563,8 +569,7 @@ export async function GET(
     return NextResponse.json(
       {
         success: false,
-        message:
-          'Unable to load notifications.',
+        message: 'Unable to load notifications.',
       },
       { status: 500 }
     );
@@ -589,16 +594,14 @@ export async function GET(
       { markAllRead: true }
 ========================================================= */
 
-export async function PATCH(
-  request: Request
-) {
+export async function PATCH(request: Request) {
   try {
+
     /* -------------------------------------------------------
        AUTHENTICATE STUDENT
     ------------------------------------------------------- */
 
-    const session =
-      await getStudentSession();
+    const session = await getStudentSession();
 
     if (!session) {
       return NextResponse.json(
@@ -615,56 +618,66 @@ export async function PATCH(
     );
 
     if (
-      !Number.isInteger(
-        applicationId
-      ) ||
+      !Number.isSafeInteger(applicationId) ||
       applicationId <= 0
     ) {
       return NextResponse.json(
         {
           success: false,
-          message:
-            'Invalid student session.',
+          message: 'Invalid student session.',
         },
         { status: 401 }
       );
     }
 
-    const body =
-      await request.json();
-
-    /* =====================================================
-       MARK ALL READ
-    ===================================================== */
+    const body = await request.json();
 
     if (
-      body.markAllRead === true
+      !body ||
+      typeof body !== 'object' ||
+      Array.isArray(body)
     ) {
-      const result =
-        await pool.query(
-          `
-          UPDATE lms_student_notifications
+      return NextResponse.json(
+        {
+          success: false,
+          message: 'Invalid request body.',
+        },
+        { status: 400 }
+      );
+    }
 
-          SET
-            is_read = TRUE,
+    /* =====================================================
+       MARK ALL NOTIFICATIONS AS READ
+    ===================================================== */
 
-            read_at = COALESCE(
-              read_at,
-              CURRENT_TIMESTAMP
-            )
+    if (body.markAllRead === true) {
 
-          WHERE application_id = $1
-            AND is_read = FALSE
+      const result = await pool.query(
+        `
+        UPDATE lms_student_notifications
 
-          RETURNING id
-          `,
-          [applicationId]
-        );
+        SET
+          is_read = TRUE,
+
+          read_at = COALESCE(
+            read_at,
+            CURRENT_TIMESTAMP
+          )
+
+        WHERE application_id = $1
+          AND is_read = FALSE
+
+        RETURNING id
+        `,
+        [applicationId]
+      );
 
       return NextResponse.json({
         success: true,
+
         message:
           'All notifications marked as read.',
+
         updatedCount:
           result.rowCount ?? 0,
       });
@@ -674,19 +687,17 @@ export async function PATCH(
        SINGLE NOTIFICATION
     ===================================================== */
 
-    const notificationId =
-      parsePositiveId(
-        body.id ??
-          body.notification_id ??
-          body.notificationId
-      );
+    const notificationId = parsePositiveId(
+      body.id ??
+      body.notification_id ??
+      body.notificationId
+    );
 
     if (!notificationId) {
       return NextResponse.json(
         {
           success: false,
-          message:
-            'Notification ID is required.',
+          message: 'Notification ID is required.',
         },
         { status: 400 }
       );
@@ -698,23 +709,16 @@ export async function PATCH(
 
     let isRead = true;
 
-    if (
-      typeof body.is_read ===
-      'boolean'
-    ) {
+    if (typeof body.is_read === 'boolean') {
       isRead = body.is_read;
-    } else if (
-      typeof body.isRead ===
-      'boolean'
-    ) {
+
+    } else if (typeof body.isRead === 'boolean') {
       isRead = body.isRead;
-    } else if (
-      body.markUnread === true
-    ) {
+
+    } else if (body.markUnread === true) {
       isRead = false;
-    } else if (
-      body.markRead === false
-    ) {
+
+    } else if (body.markRead === false) {
       isRead = false;
     }
 
@@ -722,49 +726,46 @@ export async function PATCH(
        UPDATE ONLY THE STUDENT'S OWN NOTIFICATION
     ------------------------------------------------------- */
 
-    const result =
-      await pool.query(
-        `
-        UPDATE lms_student_notifications
+    const result = await pool.query(
+      `
+      UPDATE lms_student_notifications
 
-        SET
-          is_read = $1,
+      SET
+        is_read = $1,
 
-          read_at = CASE
-            WHEN $1 = TRUE
-              THEN COALESCE(
-                read_at,
-                CURRENT_TIMESTAMP
-              )
-            ELSE NULL
-          END
+        read_at = CASE
+          WHEN $1 = TRUE
+            THEN COALESCE(
+              read_at,
+              CURRENT_TIMESTAMP
+            )
+          ELSE NULL
+        END
 
-        WHERE id = $2
-          AND application_id = $3
+      WHERE id = $2
+        AND application_id = $3
 
-        RETURNING
-          id,
-          application_id,
-          announcement_id,
-          title,
-          message,
-          type,
-          link,
-          is_read,
-          created_by,
-          created_at,
-          read_at
-        `,
-        [
-          isRead,
-          notificationId,
-          applicationId,
-        ]
-      );
+      RETURNING
+        id,
+        application_id,
+        announcement_id,
+        title,
+        message,
+        type,
+        link,
+        is_read,
+        created_by,
+        created_at,
+        read_at
+      `,
+      [
+        isRead,
+        notificationId,
+        applicationId,
+      ]
+    );
 
-    if (
-      result.rowCount === 0
-    ) {
+    if (result.rowCount === 0) {
       return NextResponse.json(
         {
           success: false,
@@ -782,10 +783,11 @@ export async function PATCH(
         ? 'Notification marked as read.'
         : 'Notification marked as unread.',
 
-      notification:
-        result.rows[0],
+      notification: result.rows[0],
     });
+
   } catch (error) {
+
     console.error(
       'Student Notifications PATCH error:',
       error
@@ -794,8 +796,7 @@ export async function PATCH(
     return NextResponse.json(
       {
         success: false,
-        message:
-          'Unable to update notification.',
+        message: 'Unable to update notification.',
       },
       { status: 500 }
     );
@@ -818,16 +819,14 @@ export async function PATCH(
    A student can ONLY delete their own notifications.
 ========================================================= */
 
-export async function DELETE(
-  request: Request
-) {
+export async function DELETE(request: Request) {
   try {
+
     /* -------------------------------------------------------
        AUTHENTICATE STUDENT
     ------------------------------------------------------- */
 
-    const session =
-      await getStudentSession();
+    const session = await getStudentSession();
 
     if (!session) {
       return NextResponse.json(
@@ -844,16 +843,13 @@ export async function DELETE(
     );
 
     if (
-      !Number.isInteger(
-        applicationId
-      ) ||
+      !Number.isSafeInteger(applicationId) ||
       applicationId <= 0
     ) {
       return NextResponse.json(
         {
           success: false,
-          message:
-            'Invalid student session.',
+          message: 'Invalid student session.',
         },
         { status: 401 }
       );
@@ -863,35 +859,28 @@ export async function DELETE(
        GET NOTIFICATION ID
     ------------------------------------------------------- */
 
-    const { searchParams } =
-      new URL(request.url);
+    const { searchParams } = new URL(request.url);
 
-    let notificationId =
-      parsePositiveId(
-        searchParams.get('id')
-      );
+    let notificationId = parsePositiveId(
+      searchParams.get('id')
+    );
 
-    /*
-     * Also support JSON body for clients that prefer
-     * sending DELETE requests with a request body.
-     */
+    /* -------------------------------------------------------
+       SUPPORT JSON DELETE BODY
+    ------------------------------------------------------- */
 
     if (!notificationId) {
       try {
-        const body =
-          await request.json();
+        const body = await request.json();
 
-        notificationId =
-          parsePositiveId(
-            body.id ??
-              body.notification_id ??
-              body.notificationId
-          );
+        notificationId = parsePositiveId(
+          body?.id ??
+          body?.notification_id ??
+          body?.notificationId
+        );
+
       } catch {
-        /*
-         * No JSON body.
-         * Continue with query parameter.
-         */
+        // No JSON body supplied.
       }
     }
 
@@ -899,8 +888,7 @@ export async function DELETE(
       return NextResponse.json(
         {
           success: false,
-          message:
-            'Notification ID is required.',
+          message: 'Notification ID is required.',
         },
         { status: 400 }
       );
@@ -910,27 +898,24 @@ export async function DELETE(
        DELETE ONLY THE STUDENT'S OWN NOTIFICATION
     ------------------------------------------------------- */
 
-    const result =
-      await pool.query(
-        `
-        DELETE FROM lms_student_notifications
+    const result = await pool.query(
+      `
+      DELETE FROM lms_student_notifications
 
-        WHERE id = $1
-          AND application_id = $2
+      WHERE id = $1
+        AND application_id = $2
 
-        RETURNING
-          id,
-          announcement_id
-        `,
-        [
-          notificationId,
-          applicationId,
-        ]
-      );
+      RETURNING
+        id,
+        announcement_id
+      `,
+      [
+        notificationId,
+        applicationId,
+      ]
+    );
 
-    if (
-      result.rowCount === 0
-    ) {
+    if (result.rowCount === 0) {
       return NextResponse.json(
         {
           success: false,
@@ -943,14 +928,18 @@ export async function DELETE(
 
     return NextResponse.json({
       success: true,
+
       message:
         'Notification deleted successfully.',
+
       id: notificationId,
+
       announcementId:
-        result.rows[0]
-          ?.announcement_id ?? null,
+        result.rows[0]?.announcement_id ?? null,
     });
+
   } catch (error) {
+
     console.error(
       'Student Notifications DELETE error:',
       error
@@ -959,11 +948,9 @@ export async function DELETE(
     return NextResponse.json(
       {
         success: false,
-        message:
-          'Unable to delete notification.',
+        message: 'Unable to delete notification.',
       },
       { status: 500 }
     );
   }
 }
-
