@@ -26,6 +26,7 @@ type AdmissionRow = {
   application_id: number;
 
   admission_number: string | null;
+  stored_admission_number: string | null;
   application_number: string | null;
 
   student_name: string | null;
@@ -35,7 +36,6 @@ type AdmissionRow = {
   admission_status: string | null;
 
   admission_letter_path: string | null;
-  admission_letter_pdf: Buffer | Uint8Array | null;
 
   surname: string | null;
   middle_name: string | null;
@@ -112,8 +112,6 @@ const COMMON_REQUIREMENTS: string[] = [
 
 /* =========================================================
    PROGRAMME-SPECIFIC REQUIREMENTS
-
-   Add approved requirements for other programmes here.
 ========================================================= */
 
 const PROGRAMME_REQUIREMENTS: Record<string, string[]> = {
@@ -209,18 +207,17 @@ function normalizeProgramme(
 function getProgrammeRequirements(
   course: string | null
 ): string[] {
-  const normalizedCourse =
-    normalizeProgramme(course);
+  const normalizedCourse = normalizeProgramme(course);
 
   if (!normalizedCourse) {
     return [...COMMON_REQUIREMENTS];
   }
 
-  const matchingProgramme =
-    Object.keys(PROGRAMME_REQUIREMENTS).find(
-      (programme) =>
-        normalizedCourse.includes(programme)
-    );
+  const matchingProgramme = Object.keys(
+    PROGRAMME_REQUIREMENTS
+  ).find((programme) =>
+    normalizedCourse.includes(programme)
+  );
 
   if (matchingProgramme) {
     return [
@@ -261,9 +258,12 @@ function formatDate(
 ========================================================= */
 
 function safeFileName(value: string): string {
-  return value.replace(
-    /[^a-zA-Z0-9_-]/g,
-    '-'
+  return (
+    value
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]/g, '-')
+      .replace(/-+/g, '-')
+      .replace(/^-|-$/g, '') || 'admission'
   );
 }
 
@@ -351,11 +351,6 @@ function generateAdmissionLetter(
         admission.student_name ||
         'Student';
 
-      const firstName =
-        admission.first_name ||
-        studentName.split(' ')[0] ||
-        'Student';
-
       const admissionNumber =
         admission.admission_number || 'N/A';
 
@@ -364,10 +359,6 @@ function generateAdmissionLetter(
 
       const admissionDate =
         formatDate(admission.admission_date);
-
-      const reportingDate =
-        process.env.SMTC_REPORTING_DATE ||
-        '……………….2026';
 
       const requirements =
         getProgrammeRequirements(admission.course);
@@ -384,18 +375,12 @@ function generateAdmissionLetter(
         size: 'A4',
         margin: 0,
         bufferPages: false,
-
         font: regularFontPath,
 
         info: {
-          Title:
-            `SMTC Admission Letter - ${admissionNumber}`,
-
-          Author:
-            'Shifah Medical Training College',
-
-          Subject:
-            'Official Admission Letter',
+          Title: `SMTC Admission Letter - ${admissionNumber}`,
+          Author: 'Shifah Medical Training College',
+          Subject: 'Official Admission Letter',
         },
       });
 
@@ -579,14 +564,8 @@ function generateAdmissionLetter(
       );
 
       doc
-        .moveTo(
-          pageWidth / 2 - 52,
-          219
-        )
-        .lineTo(
-          pageWidth / 2 + 52,
-          219
-        )
+        .moveTo(pageWidth / 2 - 52, 219)
+        .lineTo(pageWidth / 2 + 52, 219)
         .lineWidth(0.8)
         .strokeColor(COLORS.black)
         .stroke();
@@ -725,7 +704,7 @@ function generateAdmissionLetter(
       items.push({
         type: 'text',
         text:
-          `The reporting date will later be communicated to you.`,
+          'The reporting date will later be communicated to you.',
         spacing: 5,
       });
 
@@ -751,7 +730,7 @@ function generateAdmissionLetter(
         type: 'numbered',
         number: 1,
         text:
-          "Tuition fees should be paid directly to the institution’s Bank account. Personal cheques and cash are not accepted.",
+          'Tuition fees should be paid directly to the institution’s Bank account. Personal cheques and cash are not accepted.',
       });
 
       if (isCaregiving) {
@@ -766,7 +745,7 @@ function generateAdmissionLetter(
       items.push({
         type: 'text',
         text:
-          "We are looking forward to seeing you at the college and wish you God’s blessings as you prepare to join our vibrant team of students. Thank you in advance for choosing Shifah Medical Training College for your course.",
+          'We are looking forward to seeing you at the college and wish you God’s blessings as you prepare to join our vibrant team of students. Thank you in advance for choosing Shifah Medical Training College for your course.',
         spacing: 4,
       });
 
@@ -785,11 +764,6 @@ function generateAdmissionLetter(
 
       /* =================================================
          DYNAMIC LAYOUT MEASUREMENT
-
-         The content is measured before drawing.
-
-         The font scale is reduced only when needed,
-         ensuring the content fits the first A4 page.
       ================================================= */
 
       const bodyStartY = PAGE.contentStart;
@@ -816,19 +790,17 @@ function generateAdmissionLetter(
                 contentWidth,
                 size,
                 'SMTC-Bold'
-              ) + 3 * scale;
+              ) +
+              3 * scale;
 
           } else if (item.type === 'text') {
             const size =
               (item.bold ? 8.2 : 8.1) * scale;
 
-            const width =
-              contentWidth - 2;
-
             totalHeight +=
               measureText(
                 item.text,
-                width,
+                contentWidth - 2,
                 size,
                 item.bold
                   ? 'SMTC-Bold'
@@ -868,11 +840,6 @@ function generateAdmissionLetter(
 
       /* =================================================
          FIND BEST FONT SCALE
-
-         Binary search selects the largest scale that
-         fits the available content area.
-
-         Minimum font scale: 0.75
       ================================================= */
 
       let low = 0.75;
@@ -903,17 +870,20 @@ function generateAdmissionLetter(
       const requiredHeight =
         calculateContentHeight(fontScale);
 
-      console.log(
-        'Admission letter layout:',
-        {
-          student: studentName,
-          programme,
-          requirements: requirements.length,
-          fontScale,
-          requiredHeight,
-          availableBodyHeight,
-        }
-      );
+      if (requiredHeight > availableBodyHeight) {
+        throw new Error(
+          'Admission letter content exceeds the available single-page layout.'
+        );
+      }
+
+      console.log('Admission letter layout:', {
+        student: studentName,
+        programme,
+        requirements: requirements.length,
+        fontScale,
+        requiredHeight,
+        availableBodyHeight,
+      });
 
       /* =================================================
          DRAW BODY CONTENT
@@ -936,15 +906,10 @@ function generateAdmissionLetter(
               lineGap: 0.8,
             });
 
-          doc.text(
-            item.text,
-            left,
-            y,
-            {
-              width: contentWidth,
-              lineGap: 0.8,
-            }
-          );
+          doc.text(item.text, left, y, {
+            width: contentWidth,
+            lineGap: 0.8,
+          });
 
           y += height + 3 * fontScale;
 
@@ -968,16 +933,11 @@ function generateAdmissionLetter(
               lineGap: 0.8,
             });
 
-          doc.text(
-            item.text,
-            left,
-            y,
-            {
-              width: contentWidth - 2,
-              align: 'justify',
-              lineGap: 0.8,
-            }
-          );
+          doc.text(item.text, left, y, {
+            width: contentWidth - 2,
+            align: 'justify',
+            lineGap: 0.8,
+          });
 
           y +=
             height +
@@ -1000,24 +960,14 @@ function generateAdmissionLetter(
               lineGap: 0.5,
             });
 
-          doc.text(
-            '▪',
-            left + 17,
-            y,
-            {
-              lineBreak: false,
-            }
-          );
+          doc.text('▪', left + 17, y, {
+            lineBreak: false,
+          });
 
-          doc.text(
-            item.text,
-            textX,
-            y,
-            {
-              width: textWidth,
-              lineGap: 0.5,
-            }
-          );
+          doc.text(item.text, textX, y, {
+            width: textWidth,
+            lineGap: 0.5,
+          });
 
           y += height + 2 * fontScale;
 
@@ -1039,22 +989,13 @@ function generateAdmissionLetter(
               lineGap: 0.5,
             });
 
-          doc.text(
-            `${item.number}.`,
-            left + 15,
-            y
-          );
+          doc.text(`${item.number}.`, left + 15, y);
 
-          doc.text(
-            item.text,
-            textX,
-            y,
-            {
-              width: textWidth,
-              align: 'justify',
-              lineGap: 0.5,
-            }
-          );
+          doc.text(item.text, textX, y, {
+            width: textWidth,
+            align: 'justify',
+            lineGap: 0.5,
+          });
 
           y += height + 3 * fontScale;
         }
@@ -1062,8 +1003,6 @@ function generateAdmissionLetter(
 
       /* =================================================
          PRINCIPAL SIGNATURE AND STAMP
-
-         Keep both within the first page.
       ================================================= */
 
       y += 3;
@@ -1072,27 +1011,17 @@ function generateAdmissionLetter(
         .font('SMTC-Regular')
         .fontSize(8 * fontScale)
         .fillColor(COLORS.black)
-        .text(
-          'FOR PRINCIPAL',
-          left,
-          y,
-          {
-            lineBreak: false,
-          }
-        );
+        .text('FOR PRINCIPAL', left, y, {
+          lineBreak: false,
+        });
 
       const signatureY = y + 12;
 
       if (signatureExists) {
         try {
-          doc.image(
-            signaturePath,
-            left,
-            signatureY,
-            {
-              fit: [125, 42],
-            }
-          );
+          doc.image(signaturePath, left, signatureY, {
+            fit: [125, 42],
+          });
         } catch (error) {
           console.error(
             'Unable to load principal signature:',
@@ -1153,9 +1082,7 @@ function generateAdmissionLetter(
          FINAL PAGE VALIDATION
       ================================================= */
 
-      if (
-        y + 12 > PAGE.contentBottom
-      ) {
+      if (y + 12 > PAGE.contentBottom) {
         console.warn(
           'Admission letter content is close to the page boundary.',
           {
@@ -1163,6 +1090,12 @@ function generateAdmissionLetter(
             contentBottom: PAGE.contentBottom,
             fontScale,
           }
+        );
+      }
+
+      if (y + 12 >= pageHeight) {
+        throw new Error(
+          'Admission letter content exceeds the A4 page.'
         );
       }
 
@@ -1201,15 +1134,14 @@ function pdfResponse(
         'Content-Disposition':
           `attachment; filename="${filename}"`,
 
-        'Content-Length':
-          String(pdf.length),
+        'Content-Length': String(pdf.length),
 
         'Cache-Control':
           'private, no-store, no-cache, must-revalidate',
 
-        'Pragma': 'no-cache',
+        Pragma: 'no-cache',
 
-        'Expires': '0',
+        Expires: '0',
       },
     }
   );
@@ -1222,18 +1154,26 @@ function pdfResponse(
 
    1. Authenticate administrator.
    2. Validate admission ID.
-   3. Fetch admission and application.
-   4. Verify active admission.
-   5. Return existing saved PDF if available.
-   6. Generate one-page PDF if unavailable.
-   7. Save generated PDF in admissions table.
-   8. Return PDF.
+   3. Begin transaction.
+   4. Lock admission and application records.
+   5. Fetch latest application information.
+   6. Verify active admission.
+   7. Read admission number from applications.
+   8. Synchronize admissions.admission_number.
+   9. Invalidate stale PDF when admission number changes.
+   10. Generate fresh PDF.
+   11. Verify generated PDF.
+   12. Save PDF in admissions.
+   13. Commit transaction.
+   14. Return PDF.
 
-   Admission number is never regenerated.
+   IMPORTANT:
+   applications.admission_number is the source of truth.
+   This endpoint does not generate admission numbers.
 ========================================================= */
 
 export async function GET(
-  request: Request,
+  _request: Request,
   context: RouteContext
 ) {
   const client = await pool.connect();
@@ -1294,22 +1234,10 @@ export async function GET(
       );
     }
 
-    console.log(
-      '===================================='
-    );
-
-    console.log(
-      'SMTC ADMISSION LETTER REQUEST'
-    );
-
-    console.log(
-      'Admission ID:',
-      admissionId
-    );
-
-    console.log(
-      '===================================='
-    );
+    console.log('====================================');
+    console.log('SMTC ADMISSION LETTER REQUEST');
+    console.log('Admission ID:', admissionId);
+    console.log('====================================');
 
     /* =====================================================
        BEGIN TRANSACTION
@@ -1320,63 +1248,90 @@ export async function GET(
     transactionStarted = true;
 
     /* =====================================================
-       FETCH ADMISSION AND APPLICATION
+       FETCH LATEST ADMISSION AND APPLICATION
+
+       applications.admission_number is authoritative.
+
+       Both records are locked during generation to prevent
+       concurrent updates to the admission/application data.
     ===================================================== */
 
-    const result =
-      await client.query<AdmissionRow>(
-        `
-          SELECT
-            a.id AS admission_id,
-            a.application_id,
-            a.admission_number,
-            a.application_number,
-            a.student_name,
-            a.course,
-            a.intake,
-            a.admission_date,
-            a.admission_status,
-            a.admission_letter_path,
-            a.admission_letter_pdf,
+    const result = await client.query<AdmissionRow>(
+      `
+        SELECT
+          a.id AS admission_id,
+          a.application_id,
 
-            app.surname,
-            app.middle_name,
-            app.first_name,
+          NULLIF(
+            BTRIM(app.admission_number),
+            ''
+          ) AS admission_number,
 
-            app.date_of_birth,
-            app.gender,
-            app.nationality,
-            app.country,
-            app.id_passport_number,
+          a.admission_number AS stored_admission_number,
 
-            app.postal_address,
-            app.postal_code,
-            app.town,
-            app.county,
+          a.application_number,
 
-            app.mobile,
-            app.email,
+          COALESCE(
+            NULLIF(
+              BTRIM(
+                CONCAT_WS(
+                  ' ',
+                  app.surname,
+                  app.middle_name,
+                  app.first_name
+                )
+              ),
+              ''
+            ),
+            a.student_name
+          ) AS student_name,
 
-            app.kcse_index,
-            app.kcse_year,
-            app.kcse_mean_grade,
+          app.course AS course,
+          app.intake AS intake,
 
-            app.application_fee,
-            app.payment_status
+          a.admission_date,
+          a.admission_status,
 
-          FROM admissions a
+          a.admission_letter_path,
 
-          INNER JOIN applications app
-            ON app.id = a.application_id
+          app.surname,
+          app.middle_name,
+          app.first_name,
 
-          WHERE a.id = $1
+          app.date_of_birth,
+          app.gender,
+          app.nationality,
+          app.country,
+          app.id_passport_number,
 
-          LIMIT 1
+          app.postal_address,
+          app.postal_code,
+          app.town,
+          app.county,
 
-          FOR UPDATE OF a
-        `,
-        [admissionId]
-      );
+          app.mobile,
+          app.email,
+
+          app.kcse_index,
+          app.kcse_year,
+          app.kcse_mean_grade,
+
+          app.application_fee,
+          app.payment_status
+
+        FROM admissions a
+
+        INNER JOIN applications app
+          ON app.id = a.application_id
+
+        WHERE a.id = $1::integer
+
+        LIMIT 1
+
+        FOR UPDATE OF a, app
+      `,
+      [admissionId]
+    );
 
     /* =====================================================
        ADMISSION NOT FOUND
@@ -1401,8 +1356,13 @@ export async function GET(
     const admission = result.rows[0];
 
     console.log(
-      'Admission number:',
+      'Current application admission number:',
       admission.admission_number
+    );
+
+    console.log(
+      'Previously stored admission number:',
+      admission.stored_admission_number
     );
 
     /* =====================================================
@@ -1431,54 +1391,130 @@ export async function GET(
     }
 
     /* =====================================================
+       VALIDATE ADMISSION NUMBER
+
+       Never generate a new number in this endpoint.
+    ===================================================== */
+
+    const admissionNumber = String(
+      admission.admission_number || ''
+    ).trim();
+
+    if (!admissionNumber) {
+      await client.query('ROLLBACK');
+
+      transactionStarted = false;
+
+      return NextResponse.json(
+        {
+          success: false,
+          message:
+            'This application does not have an admission number. Please assign an admission number before generating the admission letter.',
+        },
+        {
+          status: 400,
+        }
+      );
+    }
+
+    /* =====================================================
+       SYNCHRONIZE ADMISSION NUMBER
+
+       applications.admission_number is authoritative.
+
+       Explicit VARCHAR casts prevent PostgreSQL from
+       inferring conflicting parameter types.
+
+       Invalidate the stored PDF only when the number
+       has actually changed.
+    ===================================================== */
+
+    const admissionNumberChanged =
+      String(
+        admission.stored_admission_number || ''
+      ).trim() !== admissionNumber;
+
+    const syncResult = await client.query(
+      `
+        UPDATE admissions
+
+        SET
+          admission_number = $1::varchar,
+
+          admission_letter_pdf =
+            CASE
+              WHEN admission_number
+                IS DISTINCT FROM $1::varchar
+              THEN NULL
+              ELSE admission_letter_pdf
+            END,
+
+          updated_at = CURRENT_TIMESTAMP
+
+        WHERE id = $2::integer
+
+        RETURNING
+          id,
+          admission_number
+      `,
+      [
+        admissionNumber,
+        admissionId,
+      ]
+    );
+
+    if (syncResult.rowCount !== 1) {
+      throw new Error(
+        'Unable to synchronize the admission number.'
+      );
+    }
+
+    if (admissionNumberChanged) {
+      console.log(
+        'Admission number changed. Previous PDF invalidated.'
+      );
+    }
+
+    /* =====================================================
        SAFE FILENAME
     ===================================================== */
 
     const safeAdmissionNumber =
-      safeFileName(
-        String(
-          admission.admission_number ||
-          admission.application_number ||
-          admissionId
-        )
-      );
+      safeFileName(admissionNumber);
 
     const filename =
       `SMTC-Admission-Letter-${safeAdmissionNumber}.pdf`;
 
     /* =====================================================
-       RETURN EXISTING PDF
-    ===================================================== */
+       GENERATE FRESH PDF
 
-    if (admission.admission_letter_pdf) {
-      console.log(
-        'Existing admission letter found.'
-      );
+       Do not return an old stored PDF.
 
-      const savedPdf = Buffer.from(
-        admission.admission_letter_pdf
-      );
-
-      await client.query('COMMIT');
-
-      transactionStarted = false;
-
-      return pdfResponse(
-        savedPdf,
-        filename
-      );
-    }
-
-    /* =====================================================
-       GENERATE NEW PDF
+       Every download uses the latest application details.
     ===================================================== */
 
     console.log(
-      'No existing admission letter found.'
+      'Generating fresh admission letter.'
     );
 
     console.log(
-      'Generating one-page admission letter.'
+      'Student:',
+      admission.student_name
+    );
+
+    console.log(
+      'Programme:',
+      admission.course
+    );
+
+    console.log(
+      'Intake:',
+      admission.intake
+    );
+
+    console.log(
+      'Admission number:',
+      admissionNumber
     );
 
     const pdfBuffer =
@@ -1496,11 +1532,12 @@ export async function GET(
     /* =====================================================
        VERIFY PDF PAGE COUNT
 
-       The PDF generator is configured for a single page.
-       This also provides a basic structural verification.
+       This is a basic PDF structure check. PDFKit normally
+       writes an individual /Type /Page object for each page.
     ===================================================== */
 
-    const pdfText = pdfBuffer.toString('latin1');
+    const pdfText =
+      pdfBuffer.toString('latin1');
 
     const pageCountMatches =
       pdfText.match(/\/Type\s*\/Page\b/g);
@@ -1514,9 +1551,7 @@ export async function GET(
       );
     }
 
-    console.log(
-      'One-page PDF verified.'
-    );
+    console.log('One-page PDF verified.');
 
     console.log(
       'PDF size:',
@@ -1524,50 +1559,50 @@ export async function GET(
     );
 
     /* =====================================================
-       SAVE PDF PATH
+       ADMISSION LETTER PATH
     ===================================================== */
 
     const letterPath =
       `/api/admin/admissions/${admissionId}/letter`;
 
     /* =====================================================
-       SAVE PDF TO DATABASE
+       SAVE FRESH PDF TO DATABASE
+
+       Explicit PostgreSQL parameter types:
+       $1 = VARCHAR
+       $2 = BYTEA
+       $3 = TEXT
+       $4 = INTEGER
     ===================================================== */
 
-    const updateResult =
-      await client.query(
-        `
-          UPDATE admissions
+    const updateResult = await client.query(
+      `
+        UPDATE admissions
 
-          SET
-            admission_letter_pdf = $1,
-            admission_letter_path = $2,
-            updated_at = CURRENT_TIMESTAMP
+        SET
+          admission_number = $1::varchar,
+          admission_letter_pdf = $2::bytea,
+          admission_letter_path = $3::text,
+          updated_at = CURRENT_TIMESTAMP
 
-          WHERE id = $3
+        WHERE id = $4::integer
 
-          RETURNING
-            id,
-            admission_number,
-            admission_letter_path,
-            admission_letter_pdf IS NOT NULL AS letter_saved
-        `,
-        [
-          pdfBuffer,
-          letterPath,
-          admissionId,
-        ]
-      );
-
-    if (
-      updateResult.rowCount === 0
-    ) {
-      throw new Error(
-        'Failed to save admission letter.'
-      );
-    }
+        RETURNING
+          id,
+          admission_number,
+          admission_letter_path,
+          admission_letter_pdf IS NOT NULL AS letter_saved
+      `,
+      [
+        admissionNumber,
+        pdfBuffer,
+        letterPath,
+        admissionId,
+      ]
+    );
 
     if (
+      updateResult.rowCount !== 1 ||
       !updateResult.rows[0].letter_saved
     ) {
       throw new Error(
@@ -1584,6 +1619,11 @@ export async function GET(
       filename
     );
 
+    console.log(
+      'Admission number:',
+      updateResult.rows[0].admission_number
+    );
+
     /* =====================================================
        COMMIT TRANSACTION
     ===================================================== */
@@ -1591,6 +1631,10 @@ export async function GET(
     await client.query('COMMIT');
 
     transactionStarted = false;
+
+    console.log(
+      'Admission letter transaction committed successfully.'
+    );
 
     /* =====================================================
        RETURN GENERATED PDF
@@ -1617,17 +1661,9 @@ export async function GET(
       }
     }
 
-    console.error(
-      '===================================='
-    );
-
-    console.error(
-      'SMTC ADMISSION LETTER ERROR'
-    );
-
-    console.error(
-      '===================================='
-    );
+    console.error('====================================');
+    console.error('SMTC ADMISSION LETTER ERROR');
+    console.error('====================================');
 
     console.error(error);
 

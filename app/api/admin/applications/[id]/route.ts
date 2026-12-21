@@ -47,8 +47,6 @@ type SupportingDocuments = {
 
 /* =========================================================
    OFFICIAL SMTC PROGRAMMES
-
-   These names match the application submission API.
 ========================================================= */
 
 const COURSE_OPTIONS = [
@@ -72,9 +70,6 @@ const COURSE_OPTIONS = [
 
 /* =========================================================
    LEGACY PROGRAMMES
-
-   Existing records using earlier programme names remain
-   valid and can still be edited without being rejected.
 ========================================================= */
 
 const LEGACY_COURSE_OPTIONS = [
@@ -219,7 +214,6 @@ function cleanValue(value: unknown): unknown {
 
   if (typeof value === 'string') {
     const trimmed = value.trim();
-
     return trimmed === '' ? null : trimmed;
   }
 
@@ -234,7 +228,6 @@ function normalizeNullableString(
   }
 
   const normalized = String(value).trim();
-
   return normalized || null;
 }
 
@@ -269,12 +262,6 @@ function errorCode(error: unknown): string | undefined {
 
 /* =========================================================
    SUPPORTING DOCUMENT NORMALIZATION
-
-   PostgreSQL JSONB can be returned as an object or,
-   depending on the query/driver, as a JSON string.
-
-   This helper ensures the API always returns a
-   predictable supporting_documents object.
 ========================================================= */
 
 function normalizeSupportingDocuments(
@@ -400,9 +387,6 @@ function normalizeSupportingDocuments(
 
 /* =========================================================
    APPLICATION RESPONSE
-
-   Preserves existing payment response properties and
-   adds a normalized supporting_documents property.
 ========================================================= */
 
 function applicationResponse(
@@ -446,8 +430,6 @@ function applicationResponse(
     ...application,
 
     supporting_documents: supportingDocuments,
-
-    // Also provide a camelCase alias for frontend convenience.
     supportingDocuments,
 
     manualMpesaCode,
@@ -695,13 +677,11 @@ export async function GET(
       );
     }
 
-    const application = applicationResponse(
-      result.rows[0]
-    );
-
     return NextResponse.json({
       success: true,
-      application,
+      application: applicationResponse(
+        result.rows[0]
+      ),
     });
   } catch (error) {
     console.error(
@@ -724,12 +704,22 @@ export async function GET(
 
 /* =========================================================
    PATCH APPLICATION
+
+   Synchronizes:
+   1. applications.admission_number
+   2. admissions.admission_number
+
+   When the admission number changes, the old stored PDF
+   is invalidated so the letter can be regenerated.
 ========================================================= */
 
 export async function PATCH(
   request: Request,
   context: RouteContext
 ) {
+  let client: PoolClient | null = null;
+  let transactionStarted = false;
+
   try {
     const admin = await requireAdmin();
 
@@ -793,15 +783,21 @@ export async function PATCH(
     const body = parsedBody as Record<string, unknown>;
 
     /* -----------------------------------------------------
-       GET EXISTING APPLICATION
+       START TRANSACTION AND LOCK APPLICATION
     ----------------------------------------------------- */
 
-    const existingResult = await pool.query(
+    client = await pool.connect();
+
+    await client.query('BEGIN');
+    transactionStarted = true;
+
+    const existingResult = await client.query(
       `
         SELECT *
         FROM applications
         WHERE id = $1
         LIMIT 1
+        FOR UPDATE
       `,
       [id]
     );
@@ -1021,9 +1017,8 @@ export async function PATCH(
     /* -----------------------------------------------------
        VALIDATE SUPPORTING DOCUMENTS JSON
 
-       PATCH supports updating the JSONB document metadata.
-       It does not upload files. Supabase uploads must be
-       handled by a separate multipart/form-data endpoint.
+       This updates document metadata only.
+       File uploads are handled separately.
     ----------------------------------------------------- */
 
     let supportingDocumentsUpdate:
@@ -1053,12 +1048,8 @@ export async function PATCH(
         );
       }
 
-      const normalized =
+      supportingDocumentsUpdate =
         normalizeSupportingDocuments(rawDocuments);
-
-      // Prevent a metadata-only PATCH from replacing
-      // existing document records with an empty object.
-      supportingDocumentsUpdate = normalized;
     } else if (
       Object.prototype.hasOwnProperty.call(
         body,
@@ -1334,8 +1325,8 @@ export async function PATCH(
     /* -----------------------------------------------------
        BUILD PARAMETERIZED SQL
 
-       Column names are taken only from the fixed
-       server-side allowlist and never from user input.
+       Column names come only from the server-side
+       EDITABLE_FIELDS allowlist and fixed status fields.
     ----------------------------------------------------- */
 
     const values: unknown[] = [];
@@ -1357,10 +1348,10 @@ export async function PATCH(
     values.push(id);
 
     /* -----------------------------------------------------
-       EXECUTE UPDATE
+       UPDATE APPLICATION
     ----------------------------------------------------- */
 
-    const result = await pool.query(
+    const result = await client.query(
       `
         UPDATE applications
         SET ${assignments.join(', ')}
@@ -1383,6 +1374,107 @@ export async function PATCH(
 
     const updatedApplication = result.rows[0];
 
+    
+/* -----------------------------------------------------
+   SYNCHRONIZE ADMISSION NUMBER
+
+   Synchronizes:
+   1. applications.admission_number
+   2. admissions.admission_number
+
+   Explicit SQL casts prevent PostgreSQL error 42P08
+   caused by inconsistent parameter type inference.
+
+   Invalidates the previous admission letter PDF
+   whenever the admission number changes.
+----------------------------------------------------- */
+
+let admissionNumberSynchronized = false;
+let admissionLetterInvalidated = false;
+
+if (updates.has('admission_number')) {
+  const newAdmissionNumber =
+    normalizeNullableString(
+      updatedApplication.admission_number
+    );
+
+  // Lock admission records belonging to this application.
+  const admissionResult = await client.query(
+    `
+      SELECT
+        id,
+        admission_number
+      FROM admissions
+      WHERE application_id = $1::integer
+      ORDER BY created_at DESC
+      FOR UPDATE
+    `,
+    [id]
+  );
+
+  // Do not allow an existing admission number to be cleared.
+  if (
+    admissionResult.rows.length > 0 &&
+    !newAdmissionNumber
+  ) {
+    throw new Error(
+      'An existing admission cannot have its admission number cleared. Please provide a valid admission number.'
+    );
+  }
+
+  if (admissionResult.rows.length > 0) {
+    const hasAdmissionNumberChanged =
+      admissionResult.rows.some(
+        (admission: {
+          admission_number: string | null;
+        }) =>
+          normalizeNullableString(
+            admission.admission_number
+          ) !== newAdmissionNumber
+      );
+
+    await client.query(
+      `
+        UPDATE admissions
+        SET
+          admission_number = $1::varchar,
+
+          admission_letter_pdf =
+            CASE
+              WHEN admission_number::text
+                   IS DISTINCT FROM $1::text
+              THEN NULL
+              ELSE admission_letter_pdf
+            END,
+
+          updated_at = NOW()
+
+        WHERE application_id = $2::integer
+      `,
+      [newAdmissionNumber, id]
+    );
+
+    admissionNumberSynchronized = true;
+
+    admissionLetterInvalidated =
+      hasAdmissionNumberChanged;
+  }
+}
+
+    /* -----------------------------------------------------
+       COMMIT TRANSACTION
+
+       Application and admission updates are committed
+       together. If either update fails, both roll back.
+    ----------------------------------------------------- */
+
+    await client.query('COMMIT');
+    transactionStarted = false;
+
+    /* -----------------------------------------------------
+       LOGGING
+    ----------------------------------------------------- */
+
     console.log(
       `Admin ${admin.email} updated application #${id} (${updatedApplication.application_number})`
     );
@@ -1402,6 +1494,18 @@ export async function PATCH(
     if (supportingDocumentsUpdate !== undefined) {
       console.log(
         `Admin ${admin.email} updated supporting document metadata for application #${id}`
+      );
+    }
+
+    if (admissionNumberSynchronized) {
+      console.log(
+        `Admission number synchronized for application #${id}: ${updatedApplication.admission_number}`
+      );
+    }
+
+    if (admissionLetterInvalidated) {
+      console.log(
+        `Stored admission letter PDF invalidated for application #${id}`
       );
     }
 
@@ -1441,11 +1545,25 @@ export async function PATCH(
     ) {
       message =
         'Supporting document information updated successfully.';
+    } else if (admissionNumberSynchronized) {
+      message =
+        admissionLetterInvalidated
+          ? 'Admission number updated successfully. The previous admission letter PDF has been invalidated and must be regenerated.'
+          : 'Admission number synchronized successfully.';
     }
 
     return NextResponse.json({
       success: true,
       message,
+
+      admission_number:
+        updatedApplication.admission_number,
+
+      admission_number_synchronized:
+        admissionNumberSynchronized,
+
+      admission_letter_invalidated:
+        admissionLetterInvalidated,
 
       application: applicationResponse(
         updatedApplication
@@ -1457,6 +1575,28 @@ export async function PATCH(
       error
     );
 
+    if (errorCode(error) === '23505') {
+      return NextResponse.json(
+        {
+          success: false,
+          message:
+            'This admission number is already assigned to another student. Please use a unique admission number. No changes were committed.',
+        },
+        { status: 409 }
+      );
+    }
+
+    if (errorCode(error) === '23503') {
+      return NextResponse.json(
+        {
+          success: false,
+          message:
+            'The update conflicts with an existing database relationship. No changes were committed.',
+        },
+        { status: 409 }
+      );
+    }
+
     return NextResponse.json(
       {
         success: false,
@@ -1467,6 +1607,19 @@ export async function PATCH(
       },
       { status: 500 }
     );
+  } finally {
+    if (client && transactionStarted) {
+      try {
+        await client.query('ROLLBACK');
+      } catch (rollbackError) {
+        console.error(
+          'APPLICATION UPDATE ROLLBACK ERROR:',
+          rollbackError
+        );
+      }
+    }
+
+    client?.release();
   }
 }
 
@@ -1479,7 +1632,6 @@ export async function DELETE(
   context: RouteContext
 ) {
   let client: PoolClient | null = null;
-
   let transactionStarted = false;
 
   try {
@@ -1513,7 +1665,6 @@ export async function DELETE(
     client = await pool.connect();
 
     await client.query('BEGIN');
-
     transactionStarted = true;
 
     /* -----------------------------------------------------
@@ -1539,10 +1690,6 @@ export async function DELETE(
     );
 
     if (!existingResult.rows.length) {
-      await client.query('ROLLBACK');
-
-      transactionStarted = false;
-
       return NextResponse.json(
         {
           success: false,
@@ -1556,8 +1703,6 @@ export async function DELETE(
 
     /* -----------------------------------------------------
        DELETE RELATED STUDENT FEE PAYMENT RECORDS
-
-       These records reference applications.id.
     ----------------------------------------------------- */
 
     await client.query(
@@ -1582,10 +1727,6 @@ export async function DELETE(
     );
 
     if (!deleteResult.rows.length) {
-      await client.query('ROLLBACK');
-
-      transactionStarted = false;
-
       return NextResponse.json(
         {
           success: false,
@@ -1601,7 +1742,6 @@ export async function DELETE(
     ----------------------------------------------------- */
 
     await client.query('COMMIT');
-
     transactionStarted = false;
 
     console.log(
@@ -1630,23 +1770,12 @@ export async function DELETE(
       },
     });
   } catch (error) {
-    if (client && transactionStarted) {
-      try {
-        await client.query('ROLLBACK');
-      } catch (rollbackError) {
-        console.error(
-          'APPLICATION DELETE ROLLBACK ERROR:',
-          rollbackError
-        );
-      }
-    }
-
-    console.error(
-      'DELETE ADMIN APPLICATION ERROR:',
-      error
-    );
-
     if (errorCode(error) === '23503') {
+      console.error(
+        'APPLICATION DELETE FOREIGN KEY ERROR:',
+        error
+      );
+
       return NextResponse.json(
         {
           success: false,
@@ -1656,6 +1785,11 @@ export async function DELETE(
         { status: 409 }
       );
     }
+
+    console.error(
+      'DELETE ADMIN APPLICATION ERROR:',
+      error
+    );
 
     return NextResponse.json(
       {
@@ -1668,6 +1802,17 @@ export async function DELETE(
       { status: 500 }
     );
   } finally {
+    if (client && transactionStarted) {
+      try {
+        await client.query('ROLLBACK');
+      } catch (rollbackError) {
+        console.error(
+          'APPLICATION DELETE ROLLBACK ERROR:',
+          rollbackError
+        );
+      }
+    }
+
     client?.release();
   }
 }

@@ -55,7 +55,7 @@ type SupportingDocuments = {
 type Admission = {
   id: number;
   application_id: number;
-  admission_number: string;
+  admission_number: string | null;
   application_number: string;
   student_name: string;
   course: string;
@@ -68,6 +68,7 @@ type Admission = {
 type Application = {
   id: number;
   application_number: string;
+  admission_number: string | null;
 
   surname: string;
   middle_name: string;
@@ -143,6 +144,17 @@ function fullName(application: Application) {
   ]
     .filter(Boolean)
     .join(' ');
+}
+
+function currentAdmissionNumber(
+  application: Application | null,
+  admission: Admission | null
+) {
+  return (
+    application?.admission_number?.trim() ||
+    admission?.admission_number?.trim() ||
+    ''
+  );
 }
 
 function formatDate(value?: string | null) {
@@ -629,62 +641,46 @@ export default function ApplicationDetailsPage() {
 
   const loadApplication = useCallback(async () => {
     if (!id) {
-      setError('Application ID is missing.');
-      setLoading(false);
-      return;
+      throw new Error('Application ID is missing.');
     }
 
-    try {
-      setLoading(true);
-      setError('');
-
-      const response = await fetch(
-        `/api/admin/applications/${encodeURIComponent(id)}`,
-        {
-          method: 'GET',
-          cache: 'no-store',
-          headers: {
-            Accept: 'application/json',
-          },
-        }
-      );
-
-      const data = await response.json().catch(() => null);
-
-      if (!response.ok || !data?.success || !data?.application) {
-        throw new Error(
-          data?.message ||
-            'Unable to load application.'
-        );
+    const response = await fetch(
+      `/api/admin/applications/${encodeURIComponent(id)}`,
+      {
+        method: 'GET',
+        cache: 'no-store',
+        headers: {
+          Accept: 'application/json',
+        },
       }
+    );
 
-      const receivedApplication =
-        data.application as Application;
+    const data = await response.json().catch(() => null);
 
-      const supportingDocuments =
-        normalizeSupportingDocuments(
-          receivedApplication.supporting_documents ??
-            receivedApplication.supportingDocuments
-        );
+    if (!response.ok || !data?.success || !data?.application) {
+      throw new Error(
+        data?.message || 'Unable to load application.'
+      );
+    }
 
-      setApplication({
-        ...receivedApplication,
-        supporting_documents: supportingDocuments,
-        supportingDocuments,
-      });
-    } catch (err) {
-      console.error('LOAD APPLICATION ERROR:', err);
+    const receivedApplication =
+      data.application as Application;
 
-      setError(
-        err instanceof Error
-          ? err.message
-          : 'Unable to load application.'
+    const supportingDocuments =
+      normalizeSupportingDocuments(
+        receivedApplication.supporting_documents ??
+          receivedApplication.supportingDocuments
       );
 
-      setApplication(null);
-    } finally {
-      setLoading(false);
-    }
+    const normalizedApplication: Application = {
+      ...receivedApplication,
+      supporting_documents: supportingDocuments,
+      supportingDocuments,
+    };
+
+    setApplication(normalizedApplication);
+
+    return normalizedApplication;
   }, [id]);
 
   /* =======================================================
@@ -692,52 +688,78 @@ export default function ApplicationDetailsPage() {
   ======================================================= */
 
   const loadAdmission = useCallback(async () => {
-    if (!id) return;
-
-    try {
-      const response = await fetch(
-        `/api/admin/admissions/application/${encodeURIComponent(id)}`,
-        {
-          method: 'GET',
-          cache: 'no-store',
-          headers: {
-            Accept: 'application/json',
-          },
-        }
-      );
-
-      if (response.status === 404) {
-        setAdmission(null);
-        return;
-      }
-
-      const data = await response.json().catch(() => null);
-
-      if (!response.ok || !data?.success) {
-        if (response.status !== 404) {
-          console.error(
-            'ADMISSION RESPONSE ERROR:',
-            data?.message || 'Unable to load admission.'
-          );
-        }
-
-        return;
-      }
-
-      setAdmission(data.admission || null);
-    } catch (err) {
-      console.error('LOAD ADMISSION ERROR:', err);
+    if (!id) {
+      setAdmission(null);
+      return null;
     }
+
+    const response = await fetch(
+      `/api/admin/admissions/application/${encodeURIComponent(id)}`,
+      {
+        method: 'GET',
+        cache: 'no-store',
+        headers: {
+          Accept: 'application/json',
+        },
+      }
+    );
+
+    if (response.status === 404) {
+      setAdmission(null);
+      return null;
+    }
+
+    const data = await response.json().catch(() => null);
+
+    if (!response.ok || !data?.success) {
+      throw new Error(
+        data?.message || 'Unable to load admission.'
+      );
+    }
+
+    const receivedAdmission =
+      (data.admission || null) as Admission | null;
+
+    setAdmission(receivedAdmission);
+
+    return receivedAdmission;
   }, [id]);
+
+  /* =======================================================
+     LOAD BOTH RECORDS
+
+     Application and admission are loaded sequentially.
+     This avoids using an outdated application number
+     while synchronizing admission information.
+  ======================================================= */
+
+  const loadAllDetails = useCallback(async () => {
+    try {
+      setLoading(true);
+      setError('');
+
+      await loadApplication();
+      await loadAdmission();
+    } catch (err) {
+      console.error('LOAD APPLICATION DETAILS ERROR:', err);
+
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to load application details.'
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, [loadApplication, loadAdmission]);
 
   /* =======================================================
      INITIAL LOAD
   ======================================================= */
 
   useEffect(() => {
-    void loadApplication();
-    void loadAdmission();
-  }, [loadApplication, loadAdmission]);
+    void loadAllDetails();
+  }, [loadAllDetails]);
 
   /* =======================================================
      REFRESH
@@ -747,10 +769,7 @@ export default function ApplicationDetailsPage() {
     setSuccess('');
     setError('');
 
-    await Promise.all([
-      loadApplication(),
-      loadAdmission(),
-    ]);
+    await loadAllDetails();
   }
 
   /* =======================================================
@@ -812,40 +831,11 @@ export default function ApplicationDetailsPage() {
 
       if (!response.ok || !data?.success) {
         throw new Error(
-          data?.message ||
-            'Unable to update application.'
+          data?.message || 'Unable to update application.'
         );
       }
 
-      if (data.application) {
-        const updatedApplication =
-          data.application as Application;
-
-        const supportingDocuments =
-          normalizeSupportingDocuments(
-            updatedApplication.supporting_documents ??
-              updatedApplication.supportingDocuments ??
-              application.supporting_documents ??
-              application.supportingDocuments
-          );
-
-        setApplication({
-          ...application,
-          ...updatedApplication,
-
-          // Keep payment state from the original record if
-          // the PATCH response does not return it.
-          payment_status:
-            updatedApplication.payment_status ??
-            application.payment_status,
-
-          supporting_documents: supportingDocuments,
-          supportingDocuments,
-        });
-      } else {
-        await loadApplication();
-      }
-
+      await loadApplication();
       await loadAdmission();
 
       setSuccess(
@@ -932,20 +922,15 @@ export default function ApplicationDetailsPage() {
 
       if (!response.ok || !data?.success) {
         throw new Error(
-          data?.message ||
-            'Unable to create admission.'
+          data?.message || 'Unable to create admission.'
         );
       }
 
-      if (data.admission) {
-        setAdmission(data.admission);
-      }
-
+      await loadApplication();
       await loadAdmission();
 
       setSuccess(
-        data.message ||
-          'Admission created successfully.'
+        data.message || 'Admission created successfully.'
       );
     } catch (err) {
       console.error('CREATE ADMISSION ERROR:', err);
@@ -962,6 +947,9 @@ export default function ApplicationDetailsPage() {
 
   /* =======================================================
      DOWNLOAD ADMISSION LETTER
+
+     The server generates the PDF from current database
+     information. The browser does not reuse an old PDF.
   ======================================================= */
 
   async function downloadAdmissionLetter() {
@@ -995,17 +983,35 @@ export default function ApplicationDetailsPage() {
       setError('');
       setSuccess('');
 
+      // Refresh both records immediately before requesting the PDF.
+      await loadApplication();
+      const latestAdmission = await loadAdmission();
+
+      if (!latestAdmission) {
+        throw new Error(
+          'The admission record could not be found.'
+        );
+      }
+
+      if (!isActive(latestAdmission.admission_status)) {
+        throw new Error(
+          'The admission is no longer active.'
+        );
+      }
+
       const response = await fetch(
-        `/api/admin/admissions/${admission.id}/letter`,
+        `/api/admin/admissions/${latestAdmission.id}/letter`,
         {
           method: 'GET',
           cache: 'no-store',
+          headers: {
+            Accept: 'application/pdf',
+          },
         }
       );
 
       if (!response.ok) {
-        let message =
-          'Unable to download admission letter.';
+        let message = 'Unable to download admission letter.';
 
         try {
           const data = await response.json();
@@ -1028,11 +1034,17 @@ export default function ApplicationDetailsPage() {
         );
       }
 
-      const contentDisposition =
-        response.headers.get('Content-Disposition');
+      const latestApplicationNumber =
+        application?.admission_number?.trim() ||
+        latestAdmission.admission_number?.trim() ||
+        latestAdmission.application_number ||
+        String(latestAdmission.id);
 
       let filename =
-        `SMTC-Admission-Letter-${admission.admission_number}.pdf`;
+        `SMTC-Admission-Letter-${latestApplicationNumber}.pdf`;
+
+      const contentDisposition =
+        response.headers.get('Content-Disposition');
 
       if (contentDisposition) {
         const filenameMatch =
@@ -1041,9 +1053,13 @@ export default function ApplicationDetailsPage() {
           );
 
         if (filenameMatch?.[1]) {
-          filename = decodeURIComponent(
-            filenameMatch[1].trim()
-          );
+          try {
+            filename = decodeURIComponent(
+              filenameMatch[1].trim()
+            );
+          } catch {
+            filename = filenameMatch[1].trim();
+          }
         }
       }
 
@@ -1066,9 +1082,7 @@ export default function ApplicationDetailsPage() {
       await loadAdmission();
 
       setSuccess(
-        admission.admission_letter_path
-          ? 'Admission letter downloaded successfully.'
-          : 'Admission letter generated, saved and downloaded successfully.'
+        'Admission letter generated using the latest available admission details, saved and downloaded successfully.'
       );
     } catch (err) {
       console.error('ADMISSION LETTER ERROR:', err);
@@ -1123,7 +1137,7 @@ export default function ApplicationDetailsPage() {
           <div className="mt-6 flex flex-col justify-center gap-3 sm:flex-row">
             <button
               type="button"
-              onClick={() => void loadApplication()}
+              onClick={() => void loadAllDetails()}
               className="inline-flex items-center justify-center gap-2 rounded-xl border border-red-200 bg-white px-4 py-2.5 text-sm font-bold text-red-700"
             >
               <RefreshCw className="h-4 w-4" />
@@ -1167,6 +1181,9 @@ export default function ApplicationDetailsPage() {
 
   const admissionLetterSaved =
     Boolean(admission?.admission_letter_path);
+
+  const displayedAdmissionNumber =
+    currentAdmissionNumber(application, admission);
 
   const canCreateAdmission =
     applicationApproved &&
@@ -1212,9 +1229,14 @@ export default function ApplicationDetailsPage() {
           <button
             type="button"
             onClick={refreshDetails}
-            className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-semibold text-slate-600 transition hover:border-brand-green hover:text-brand-green"
+            disabled={loading}
+            className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-semibold text-slate-600 transition hover:border-brand-green hover:text-brand-green disabled:opacity-50"
           >
-            <RefreshCw className="h-4 w-4" />
+            {loading ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <RefreshCw className="h-4 w-4" />
+            )}
             Refresh Details
           </button>
         </div>
@@ -1314,12 +1336,13 @@ export default function ApplicationDetailsPage() {
                       </p>
 
                       <p className="mt-1 break-words text-2xl font-bold text-brand-dark">
-                        {admission.admission_number}
+                        {displayedAdmissionNumber || 'Not assigned'}
                       </p>
 
                       <p className="mt-1 text-xs text-slate-500">
-                        This admission number is stored permanently
-                        against this admission.
+                        This number reflects the latest admission
+                        number available in the application and
+                        admission records.
                       </p>
                     </div>
 
@@ -1374,16 +1397,11 @@ export default function ApplicationDetailsPage() {
                         </h3>
 
                         {canDownloadAdmissionLetter ? (
-                          admissionLetterSaved ? (
-                            <p className="mt-1 text-sm text-green-700">
-                              Saved admission letter available.
-                            </p>
-                          ) : (
-                            <p className="mt-1 text-sm text-slate-500">
-                              The admission letter will be generated
-                              and saved when downloaded.
-                            </p>
-                          )
+                          <p className="mt-1 text-sm text-green-700">
+                            {admissionLetterSaved
+                              ? 'An admission letter is saved. The latest version will be regenerated when downloaded.'
+                              : 'The admission letter will be generated and saved when downloaded.'}
+                          </p>
                         ) : (
                           <p className="mt-1 text-sm text-slate-500">
                             The application must be approved, payment
@@ -1408,7 +1426,7 @@ export default function ApplicationDetailsPage() {
                             ? 'Verify the application fee first'
                             : !admissionActive
                               ? 'Admission must be active'
-                              : 'Download admission letter'
+                              : 'Generate and download the latest admission letter'
                       }
                       className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl bg-brand-green px-5 py-3 text-sm font-bold text-white transition hover:bg-brand-dark disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-500"
                     >
@@ -1420,9 +1438,7 @@ export default function ApplicationDetailsPage() {
 
                       {letterLoading
                         ? 'Preparing Letter...'
-                        : admissionLetterSaved
-                          ? 'Download Admission Letter'
-                          : 'Generate & Download Letter'}
+                        : 'Generate & Download Letter'}
                     </button>
                   </div>
 
